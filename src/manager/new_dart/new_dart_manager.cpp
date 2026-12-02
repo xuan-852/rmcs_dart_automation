@@ -36,7 +36,9 @@ public:
         , command_component_(
               create_partner_component<CommandComponent>(get_component_name() + "_command"))
         , belt_(*this, *command_component_, "/dart/belt_action")
-        , carriage_(*this, *command_component_, "/dart/carriage_action") {
+        , carriage_(*this, *command_component_, "/dart/carriage_action")
+        , chassis_(*this, *command_component_, "/dart/chassis_action")
+        , trigger_(*command_component_, "/dart/trigger_servo") {
             
         // ── 1. 注册输入与状态输出 ───────────────────────────────────────────
         register_input("/dart/manager/command", command_input_, false);
@@ -72,6 +74,7 @@ public:
     void before_updating() override {
         belt_.bind_optional(logger_);
         carriage_.bind_optional(logger_);
+        chassis_.bind_optional(logger_);
 
         if (!command_input_.ready()) {
             command_input_.make_and_bind_directly(std::string{});
@@ -142,7 +145,8 @@ private:
             return;
         }
 
-        auto task = make_task(command, belt_, carriage_, runtime_state_, settings_);
+        auto task = make_task(
+            command, belt_, carriage_, chassis_, trigger_, runtime_state_, settings_);
         if (!task) {
             last_error_ = "unknown command: " + command;
             RCLCPP_ERROR(logger_, "[DartAgent] unknown command \"%s\"", command.c_str());
@@ -182,7 +186,8 @@ private:
         last_error_.clear();
         safe_stop_all();
 
-        if (auto init_task = make_task("dart-init", belt_, carriage_, runtime_state_, settings_)) {
+        if (auto init_task = make_task(
+                "dart-init", belt_, carriage_, chassis_, trigger_, runtime_state_, settings_)) {
             task_queue_.push_back(std::move(init_task));
             RCLCPP_INFO(
                 logger_, "[DartAgent] %s -> queued \"dart-init\"",
@@ -236,6 +241,7 @@ private:
     void safe_stop_all() {
         belt_.safe_stop();
         carriage_.safe_stop();
+        chassis_.safe_stop();
     }
 
     void publish_state() {
@@ -250,6 +256,8 @@ private:
     std::shared_ptr<CommandComponent> command_component_;
     BeltActionResource belt_;
     CarriageActionResource carriage_;
+    ChassisActionResource chassis_;
+    TriggerServoResource trigger_;
 
     NewDartSettings settings_;
     manager::ManagerRuntimeState runtime_state_;

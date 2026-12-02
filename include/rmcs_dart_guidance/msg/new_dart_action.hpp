@@ -43,6 +43,19 @@ struct CarriageActionCommand {
     double target_angle{0.0};              // GOTO 目标绝对角度（rad）
 };
 
+// 4z 底座调平上层动作类型
+enum class ChassisActionType : uint8_t {
+    IDLE = 0,
+    HOLD = 1,            // 四腿零速刹停
+    ZERO_CALIBRATE = 2,  // 四腿下行找底部微动 → 全部触底锁存零点 → 同步上行回退
+    LEVEL = 3,           // 四轴调平 → 找参考腿触底 → 三轴最终调平
+};
+
+struct ChassisActionCommand {
+    uint32_t seq{0};
+    ChassisActionType type{ChassisActionType::IDLE};
+};
+
 // 机构执行组件回执（ack_seq 必须等于下发的 seq 才代表对应命令的状态）
 struct ActionFeedback {
     uint32_t ack_seq{0};

@@ -116,20 +116,33 @@ private:
         if (is_new) {
             home_phase_ = HomePhase::kSeekSwitch;
             home_hit_angle_ = 0.0;
+            home_switch_confirm_ticks_ = 0;
         }
 
         if (home_phase_ == HomePhase::kSeekSwitch) {
             drive_velocity(param_home_velocity_);
             if (*micro_switch_) {
-                home_hit_angle_ = *angle_;
-                home_phase_ = HomePhase::kBackOff;
-                RCLCPP_INFO(
-                    get_logger(), "[CarriageAction] switch hit at %.3f, backing off",
-                    home_hit_angle_);
-            } else if (active_ticks_ % 1000 == 0) {
-                RCLCPP_INFO(
-                    get_logger(), "[CarriageAction] seeking: angle=%.3f vel=%.3f", *angle_,
-                    *velocity_);
+                ++home_switch_confirm_ticks_;
+                if (home_switch_confirm_ticks_ >= kSwitchConfirmTicks) {
+                    home_hit_angle_ = *angle_;
+                    home_phase_ = HomePhase::kBackOff;
+                    RCLCPP_INFO(
+                        get_logger(), "[CarriageAction] switch hit at %.3f, backing off",
+                        home_hit_angle_);
+                }
+            } else {
+                if (home_switch_confirm_ticks_ > 0) {
+                    RCLCPP_WARN(
+                        get_logger(),
+                        "[CarriageAction] micro_switch glitch ignored (%u ticks at angle=%.3f)",
+                        home_switch_confirm_ticks_, *angle_);
+                    home_switch_confirm_ticks_ = 0;
+                }
+                if (active_ticks_ % 1000 == 0) {
+                    RCLCPP_INFO(
+                        get_logger(), "[CarriageAction] seeking: angle=%.3f vel=%.3f", *angle_,
+                        *velocity_);
+                }
             }
             return MechStatus::BUSY;
         }
@@ -206,8 +219,10 @@ private:
     MechStatus status_{MechStatus::IDLE};
 
     // ── 归零状态 ────────────────────────────────────────────────────────────
+    static constexpr uint32_t kSwitchConfirmTicks = 30;
     HomePhase home_phase_{HomePhase::kSeekSwitch};
     double home_hit_angle_{0.0};
+    uint32_t home_switch_confirm_ticks_{0};
 
     // ── 定位状态 ────────────────────────────────────────────────────────────
     double goto_target_rel_{0.0};

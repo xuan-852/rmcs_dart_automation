@@ -23,6 +23,9 @@
   <class type="rmcs_dart_guidance::v2::CarriageActionComponent" base_class_type="rmcs_executor::Component">
     <description>New launcher carriage action runner: executes homing and goto actions with seq ack.</description>
   </class>
+  <class type="rmcs_dart_guidance::v2::ChassisActionComponent" base_class_type="rmcs_executor::Component">
+    <description>New launcher 4z chassis action runner: executes zero calibration and IMU leveling.</description>
+  </class>
   <class type="rmcs_dart_guidance::v2::DartAgentTestDriver" base_class_type="rmcs_executor::Component">
     <description>Bench-only command script driver for DartAgent. Do not use on the field.</description>
   </class>
