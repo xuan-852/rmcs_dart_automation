@@ -56,6 +56,7 @@ public:
 
         load_launch_carriage_positions();
         load_vision_aim_target_setpoints();
+        load_filling_enabled();
         reset_fire_count();
         sync_debug_outputs();
         RCLCPP_INFO(logger_, "[DartManager] initialized (resource-owned mechanism IO)");
@@ -380,6 +381,15 @@ private:
             settings_.vision_aim_target_setpoints[i] = setpoint;
         }
         settings_.vision_aim_target_setpoints_configured = configured;
+    }
+
+    void load_filling_enabled() {
+        get_parameter_or("filling_enabled", settings_.filling_enabled, true);
+        if (!settings_.filling_enabled) {
+            RCLCPP_WARN(
+                logger_,
+                "[DartManager] filling_enabled=false: skipping filling actions in auto tasks");
+        }
     }
 
     class CommandComponent : public rmcs_executor::Component {

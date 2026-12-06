@@ -31,10 +31,12 @@ public:
         init->also(
             std::make_shared<BeltCommandAction>(
                 "belt_init", resources.belt, BeltCommand::INIT, kMechanismTimeoutTicks));
-        init->also(
-            std::make_shared<FillingCommandAction>(
-                "filling_lift_up", resources.filling, FillingCommand::LIFT_UP,
-                kMechanismTimeoutTicks));
+        if (settings.filling_enabled) {
+            init->also(
+                std::make_shared<FillingCommandAction>(
+                    "filling_lift_up", resources.filling, FillingCommand::LIFT_UP,
+                    kMechanismTimeoutTicks));
+        }
 
         auto carriage_seq = std::make_shared<ActionSequence>("carriage_calibrate_seq");
         carriage_seq->then(

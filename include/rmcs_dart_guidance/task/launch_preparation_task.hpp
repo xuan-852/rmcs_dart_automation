@@ -43,7 +43,7 @@ public:
                 "yaw_vision_aim_begin", resources.yaw, YawCommand::VISION_AIM,
                 settings.vision_aim_target_setpoints[setpoint_index]));
 
-        if (runtime_state.fire_count == 0) {
+        if (runtime_state.fire_count == 0 || !settings.filling_enabled) {
             then(
                 std::make_shared<BeltCommandAction>(
                     "belt_down_slow", resources.belt, BeltCommand::DOWN_SLOW,

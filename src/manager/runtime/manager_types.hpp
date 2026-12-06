@@ -35,6 +35,7 @@ struct ManagerSettings {
     bool launch_carriage_positions_configured{false};
     std::array<double, 4> vision_aim_target_setpoints{};
     bool vision_aim_target_setpoints_configured{false};
+    bool filling_enabled{true};
 };
 
 struct ManagerQueuedTaskInfo {

@@ -55,7 +55,7 @@ private:
             "yaw_vision_aim_begin_" + std::to_string(suffix), resources.yaw,
             YawCommand::VISION_AIM, settings.vision_aim_target_setpoints[setpoint_index]));
 
-        if (is_first) {
+        if (is_first || !settings.filling_enabled) {
             then(std::make_shared<BeltCommandAction>(
                 "belt_down_slow_" + std::to_string(suffix), resources.belt,
                 BeltCommand::DOWN_SLOW, kMechanismTimeoutTicks));
