@@ -33,14 +33,14 @@ enum class CarriageActionType : uint8_t {
     IDLE = 0,
     HOLD = 1,       // 零速刹停
     HOME = 2,       // 撞微动开关 → 反向退离
-    GOTO = 3,       // P 控转到目标绝对角度
+    GOTO = 3,       // 位置 PID 控转到目标相对编码器位置（counts）
     CALIBRATE = 4,  // 标零脉冲
 };
 
 struct CarriageActionCommand {
     uint32_t seq{0};
     CarriageActionType type{CarriageActionType::IDLE};
-    double target_angle{0.0};              // GOTO 目标绝对角度（rad）
+    int64_t target_encoder{0};             // GOTO 目标编码器位置（相对软件零点，counts）
 };
 
 // 4z 底座调平上层动作类型

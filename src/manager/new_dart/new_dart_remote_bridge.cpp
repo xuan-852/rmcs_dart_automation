@@ -1,6 +1,5 @@
 #include <atomic>
 #include <cstdint>
-#include <optional>
 #include <string>
 
 #include <rclcpp/logging.hpp>
@@ -13,16 +12,16 @@ namespace rmcs_dart_guidance::v2 {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // DartAgentRemoteBridge
-//   新镖架遥控器桥：将 DR16 拨杆边沿按规则表翻为 /dart/manager/command。
+//   新镖架遥控器桥：将 DR16 拨杆边沿与调试 ROS 话题翻为 /dart/manager/command。
 //
 //   键位：
-//     左 UP    + 右 MID           手动（发出 "stop" 中止运行中任务回 IDLE）
+//     左 UP                      手动（发出 "stop" 中止运行中任务回 IDLE）
 //     左右双下                    急停（发出 "cancel"，硬件层 NaN 急停 + DartAgent 锁 ERROR）
 //     左 DOWN → MID               recover（解锁 ERROR + 清发射计数 + 自动归零）
 //     左 MID  + 右 MID → DOWN     发射准备 ⇄ 取消准备（toggle）
 //     左 MID  + 右 MID → UP       发射
 //     左 MID  + 右 MID + 旋钮 DOWN 保持 3s → 底盘 4z 寻底+调平 ("dart-chassis-level")
-//     ROS 话题 /chassis/calibrate /chassis/leveling → 分别触发标零 / 调平
+//     ROS 话题 /chassis/calibrate /chassis/leveling /carriage/home → 触发单步调试任务
 // ═════════════════════════════════════════════════════════════════════════════
 class DartAgentRemoteBridge
     : public rmcs_executor::Component
@@ -81,7 +80,7 @@ public:
         }
 
         RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] 键位：");
-        RCLCPP_INFO(get_logger(), "  manual  : left=UP         right=MID (发 stop 中止任务回 IDLE)");
+        RCLCPP_INFO(get_logger(), "  manual  : left=UP         (发 stop 中止任务回 IDLE)");
         RCLCPP_INFO(get_logger(), "  recover : left=DOWN->MID  (解锁 ERROR 并触发 dart-init)");
         RCLCPP_INFO(get_logger(), "  prepare : left=MID        right=MID->DOWN (toggle cancel)");
         RCLCPP_INFO(get_logger(), "  fire    : left=MID        right=MID->UP");
@@ -91,93 +90,128 @@ public:
     }
 
     void update() override {
-        using rmcs_msgs::Switch;
-
-        *command_output_ = std::string{};
-
         const auto left = *switch_left_;
         const auto right = *switch_right_;
 
-        if (left == Switch::DOWN && right == Switch::DOWN) {
-            *command_output_ = "cancel";
-            prepare_armed_ = false;
-            rotary_hold_ticks_ = 0;
-        } else if (left == Switch::UP) {
-            if (right == Switch::MIDDLE)
-                *command_output_ = "stop";
-            prepare_armed_ = false;
-            rotary_hold_ticks_ = 0;
-        } else if (
-            left == Switch::UNKNOWN || right == Switch::UNKNOWN || prev_left_ == Switch::UNKNOWN
-            || prev_right_ == Switch::UNKNOWN) {
-            // 接收机断联或上电首帧：只更新历史状态，不触发边沿任务
-            prepare_armed_ = false;
-            rotary_hold_ticks_ = 0;
-        } else {
-            bool rule_triggered = false;
-            for (const auto& rule : kRules) {
-                const bool hit = (!rule.prev_left || *rule.prev_left == prev_left_)
-                              && (!rule.left || *rule.left == left)
-                              && (!rule.prev_right || *rule.prev_right == prev_right_)
-                              && (!rule.right || *rule.right == right);
-                if (!hit)
-                    continue;
-
-                prepare_armed_ = rule.toggles_prepare ? !prepare_armed_ : false;
-                const char* cmd = (rule.toggles_prepare && !prepare_armed_) ? rule.cmd_off : rule.cmd_on;
-                *command_output_ = std::string{cmd};
-                RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] -> \"%s\"", cmd);
-                rule_triggered = true;
-                break;
-            }
-
-            if (left == Switch::MIDDLE && right == Switch::MIDDLE
-                && *rotary_knob_switch_ == Switch::DOWN) {
-                ++rotary_hold_ticks_;
-            } else {
-                rotary_hold_ticks_ = 0;
-            }
-
-            if (!rule_triggered) {
-                if (chassis_zero_calibrate_pending_.exchange(false, std::memory_order_relaxed)) {
-                    *command_output_ = "dart-chassis-zero-calibrate";
-                    RCLCPP_INFO(
-                        get_logger(), "[DartAgentRemoteBridge] -> \"dart-chassis-zero-calibrate\"");
-                } else if (chassis_level_pending_.exchange(false, std::memory_order_relaxed)) {
-                    *command_output_ = "dart-chassis-level";
-                    RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] -> \"dart-chassis-level\"");
-                } else if (carriage_home_pending_.exchange(false, std::memory_order_relaxed)) {
-                    *command_output_ = "dart-carriage-home";
-                    RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] -> \"dart-carriage-home\"");
-                } else if (rotary_hold_ticks_ == kRotaryLevelHoldTicks) {
-                    *command_output_ = "dart-chassis-level";
-                    RCLCPP_INFO(
-                        get_logger(),
-                        "[DartAgentRemoteBridge] rotary hold 3s -> \"dart-chassis-level\"");
-                }
-            }
-        }
+        *command_output_ = std::string{};
+        process_switches(left, right);
 
         prev_left_ = left;
         prev_right_ = right;
     }
 
 private:
-    struct SwitchRule {
-        std::optional<rmcs_msgs::Switch> prev_left;
-        std::optional<rmcs_msgs::Switch> left;
-        std::optional<rmcs_msgs::Switch> prev_right;
-        std::optional<rmcs_msgs::Switch> right;
-        bool toggles_prepare;
-        const char* cmd_on;
-        const char* cmd_off;
-    };
+    void process_switches(rmcs_msgs::Switch left, rmcs_msgs::Switch right) {
+        using rmcs_msgs::Switch;
 
-    static constexpr SwitchRule kRules[] = {
-        {rmcs_msgs::Switch::DOWN,   rmcs_msgs::Switch::MIDDLE, std::nullopt,               std::nullopt,               false, "recover",             nullptr},
-        {rmcs_msgs::Switch::MIDDLE, rmcs_msgs::Switch::MIDDLE, rmcs_msgs::Switch::MIDDLE,  rmcs_msgs::Switch::DOWN,    true,  "dart-launch-prepare", "dart-launch-cancel"},
-        {rmcs_msgs::Switch::MIDDLE, rmcs_msgs::Switch::MIDDLE, rmcs_msgs::Switch::MIDDLE,  rmcs_msgs::Switch::UP,      false, "dart-fire",           nullptr},
-    };
+        // 1. 双下急停：最高优先级
+        if (left == Switch::DOWN && right == Switch::DOWN) {
+            clear_auto_state();
+            *command_output_ = "cancel";
+            return;
+        }
+
+        // 2. 手动档（左 UP，含 UP+MID 和 UP+DOWN）：中止自动任务回 IDLE
+        if (left == Switch::UP) {
+            clear_auto_state();
+            *command_output_ = "stop";
+            return;
+        }
+
+        // 3. 遥控断联或上电首帧：只更新历史状态，不触发任何边沿
+        if (is_link_lost_or_first_frame(left, right)) {
+            clear_auto_state();
+            return;
+        }
+
+        // 4. 拨杆边沿命令（一眼看全，不用跳去别的函数）
+        if (detect_recover(left)) {
+            prepare_armed_ = false;
+            emit_command("recover");
+            return;
+        }
+        if (detect_carriage_home(left, right)) {
+            prepare_armed_ = false;
+            emit_command("dart-carriage-home");
+            return;
+        }
+        if (detect_prepare_toggle(left, right)) {
+            prepare_armed_ = !prepare_armed_;
+            emit_command(prepare_armed_ ? "dart-launch-prepare" : "dart-launch-cancel");
+            return;
+        }
+        if (detect_fire(left, right)) {
+            prepare_armed_ = false;
+            emit_command("dart-fire");
+            return;
+        }
+
+        // 5. ROS 调试话题与旋钮长按触发
+        if (chassis_zero_calibrate_pending_.exchange(false, std::memory_order_relaxed)) {
+            emit_command("dart-chassis-zero-calibrate");
+            return;
+        }
+        if (chassis_level_pending_.exchange(false, std::memory_order_relaxed)) {
+            emit_command("dart-chassis-level");
+            return;
+        }
+        if (carriage_home_pending_.exchange(false, std::memory_order_relaxed)) {
+            emit_command("dart-carriage-home");
+            return;
+        }
+        if (check_rotary_level_hold(left, right)) {
+            emit_command("dart-chassis-level");
+        }
+    }
+
+    bool is_link_lost_or_first_frame(rmcs_msgs::Switch left, rmcs_msgs::Switch right) const {
+        using rmcs_msgs::Switch;
+        return left == Switch::UNKNOWN || right == Switch::UNKNOWN
+            || prev_left_ == Switch::UNKNOWN || prev_right_ == Switch::UNKNOWN;
+    }
+
+    bool detect_recover(rmcs_msgs::Switch left) const {
+        return prev_left_ == rmcs_msgs::Switch::DOWN && left == rmcs_msgs::Switch::MIDDLE;
+    }
+
+    bool detect_carriage_home(rmcs_msgs::Switch left, rmcs_msgs::Switch right) const {
+        using rmcs_msgs::Switch;
+        return prev_left_ == Switch::UP && left == Switch::MIDDLE && right == Switch::MIDDLE;
+    }
+
+    bool detect_prepare_toggle(rmcs_msgs::Switch left, rmcs_msgs::Switch right) const {
+        using rmcs_msgs::Switch;
+        return left == Switch::MIDDLE && prev_right_ == Switch::MIDDLE && right == Switch::DOWN;
+    }
+
+    bool detect_fire(rmcs_msgs::Switch left, rmcs_msgs::Switch right) const {
+        using rmcs_msgs::Switch;
+        return left == Switch::MIDDLE && prev_right_ == Switch::MIDDLE && right == Switch::UP;
+    }
+
+    bool check_rotary_level_hold(rmcs_msgs::Switch left, rmcs_msgs::Switch right) {
+        using rmcs_msgs::Switch;
+        if (left == Switch::MIDDLE && right == Switch::MIDDLE
+            && *rotary_knob_switch_ == Switch::DOWN) {
+            ++rotary_hold_ticks_;
+        } else {
+            rotary_hold_ticks_ = 0;
+        }
+        return rotary_hold_ticks_ == kRotaryLevelHoldTicks;
+    }
+
+    void clear_auto_state() {
+        prepare_armed_ = false;
+        rotary_hold_ticks_ = 0;
+        chassis_zero_calibrate_pending_.store(false, std::memory_order_relaxed);
+        chassis_level_pending_.store(false, std::memory_order_relaxed);
+        carriage_home_pending_.store(false, std::memory_order_relaxed);
+    }
+
+    void emit_command(const char* cmd) {
+        *command_output_ = std::string{cmd};
+        RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] -> \"%s\"", cmd);
+    }
 
     static constexpr uint32_t kRotaryLevelHoldTicks = 3000;
 

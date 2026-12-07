@@ -53,9 +53,10 @@ public:
         get_parameter_or("dart_count", dart_count, int64_t{0});
         settings_.dart_count = static_cast<int>(dart_count);
         for (int i = 0; i < NewDartSettings::kMaxSlots; ++i) {
+            int64_t staypoint = 0;
             get_parameter_or(
-                "dart_" + std::to_string(i) + "_carriage_staypoint",
-                settings_.staypoints[static_cast<std::size_t>(i)], 0.0);
+                "dart_" + std::to_string(i) + "_carriage_staypoint", staypoint, int64_t{0});
+            settings_.staypoints[static_cast<std::size_t>(i)] = staypoint;
         }
         get_parameter_or("belt_trigger_distance", settings_.belt_trigger_distance, 0.0);
 

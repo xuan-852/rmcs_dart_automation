@@ -103,8 +103,8 @@ public:
         }
     }
 
-    uint32_t request(Type type, double target_angle = 0.0) {
-        *command_ = Cmd{++seq_, type, target_angle};
+    uint32_t request(Type type, int64_t target_encoder = 0) {
+        *command_ = Cmd{++seq_, type, target_encoder};
         return seq_;
     }
 
@@ -212,12 +212,12 @@ private:
 // 2. 通用带序号发令 Action（对标 action/mechanism_command_action.hpp）
 // ═════════════════════════════════════════════════════════════════════════════
 
-template <typename Resource, typename CommandType>
+template <typename Resource, typename CommandType, typename ParamT = double>
 class SeqCommandAction final : public manager::IAction {
 public:
     SeqCommandAction(
         std::string name, Resource& resource, CommandType cmd, uint64_t timeout_ticks,
-        double param = 0.0)
+        ParamT param = ParamT{})
         : IAction(std::move(name))
         , resource_(resource)
         , cmd_(cmd)
@@ -248,7 +248,7 @@ private:
     Resource& resource_;
     CommandType cmd_;
     uint64_t timeout_ticks_;
-    double param_;
+    ParamT param_;
     uint32_t req_seq_{0};
 };
 
@@ -260,7 +260,7 @@ struct NewDartSettings {
     static constexpr int kMaxSlots = 8;
 
     int dart_count{0};
-    std::array<double, kMaxSlots> staypoints{};
+    std::array<int64_t, kMaxSlots> staypoints{};
     double belt_trigger_distance{0.0};
 
     bool configured() const {
@@ -272,109 +272,119 @@ inline std::shared_ptr<manager::Task> make_task(
     const std::string& cmd, BeltActionResource& belt, CarriageActionResource& carriage,
     ChassisActionResource& chassis, TriggerServoResource& trigger,
     manager::ManagerRuntimeState& runtime_state, const NewDartSettings& settings) {
-    using BeltType = rmcs_dart_guidance::msg::BeltActionType;
+    (void)belt;
+    (void)chassis;
+    (void)trigger;
+    (void)runtime_state;
+    (void)settings;
+
     using CarriageType = rmcs_dart_guidance::msg::CarriageActionType;
-    using ChassisType = rmcs_dart_guidance::msg::ChassisActionType;
-    using BeltAction = SeqCommandAction<BeltActionResource, BeltType>;
-    using CarriageAction = SeqCommandAction<CarriageActionResource, CarriageType>;
-    using ChassisAction = SeqCommandAction<ChassisActionResource, ChassisType>;
+    using CarriageAction = SeqCommandAction<CarriageActionResource, CarriageType, int64_t>;
 
     constexpr uint64_t kHomeTimeoutTicks = 500000;
-    constexpr uint64_t kMechanismTimeoutTicks = 300000;
     constexpr uint64_t kCalibrateTimeoutTicks = 1000;
-    constexpr uint64_t kServoSettleTicks = 300;
-    constexpr uint64_t kFireSettleTicks = 500;
-    constexpr uint64_t kChassisZeroTimeoutTicks = 20000;
-    constexpr uint64_t kChassisLevelTimeoutTicks = 60000;
 
-    if (cmd == "dart-init") {
-        auto task = std::make_shared<manager::Task>("dart-init", "初始化");
-        task->then(std::make_shared<BeltAction>(
-            "belt_home", belt, BeltType::HOME_TO_STALL, kHomeTimeoutTicks));
-        task->then(std::make_shared<BeltAction>(
-            "belt_calibrate", belt, BeltType::CALIBRATE, kCalibrateTimeoutTicks));
-        // 弹舱机械暂未接线，测试同步带期间跳过 carriage_home / carriage_calibrate
-        // task->then(std::make_shared<CarriageAction>(
-        //     "carriage_home", carriage, CarriageType::HOME, kHomeTimeoutTicks));
-        // task->then(std::make_shared<CarriageAction>(
-        //     "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeoutTicks));
-        task->then(std::make_shared<TriggerServoAction>(
-            "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
-        return task;
-    }
+    // 单独调试 carriage 阶段暂时注释其余任务；恢复时取消注释即可
+    // using BeltType = rmcs_dart_guidance::msg::BeltActionType;
+    // using ChassisType = rmcs_dart_guidance::msg::ChassisActionType;
+    // using BeltAction = SeqCommandAction<BeltActionResource, BeltType>;
+    // using ChassisAction = SeqCommandAction<ChassisActionResource, ChassisType>;
 
-    if (cmd == "dart-launch-prepare") {
-        auto task = std::make_shared<manager::Task>("dart-launch-prepare", "发射准备");
-        const int idx = static_cast<int>(runtime_state.fire_count);
-        const bool slot_ok = settings.configured() && idx >= 0 && idx < settings.dart_count;
-        // 弹舱机械暂未接线，测试同步带期间跳过 carriage_goto_current
-        // const double target_angle =
-        //     slot_ok ? settings.staypoints[static_cast<std::size_t>(idx)] : 0.0;
+    // constexpr uint64_t kMechanismTimeoutTicks = 300000;
+    // constexpr uint64_t kServoSettleTicks = 300;
+    // constexpr uint64_t kFireSettleTicks = 500;
+    // constexpr uint64_t kChassisZeroTimeoutTicks = 20000;
+    // constexpr uint64_t kChassisLevelTimeoutTicks = 60000;
 
-        task->then(std::make_shared<manager::ConfigurationGuardAction>(
-            "settings_and_slot_configured", slot_ok));
-        // task->then(std::make_shared<CarriageAction>(
-        //     "carriage_goto_current", carriage, CarriageType::GOTO, kMechanismTimeoutTicks,
-        //     target_angle));
-        task->then(std::make_shared<TriggerServoAction>(
-            "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
-        task->then(std::make_shared<BeltAction>(
-            "belt_down_to_trigger", belt, BeltType::PULL_TO_TRIGGER, kMechanismTimeoutTicks,
-            -std::abs(settings.belt_trigger_distance)));
-        task->then(std::make_shared<manager::DelayAction>("settle_delay", 200));
-        task->then(std::make_shared<TriggerServoAction>(
-            "trigger_lock", trigger, /*lock=*/true, kServoSettleTicks));
-        task->then(std::make_shared<BeltAction>(
-            "belt_up_to_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
-        return task;
-    }
+    // //后面会重写一遍，现在看起来很乱是正常的
+    // if (cmd == "dart-init") {
+    //     auto task = std::make_shared<manager::Task>("dart-init", "初始化");
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_home", belt, BeltType::HOME_TO_STALL, kHomeTimeoutTicks));
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_calibrate", belt, BeltType::CALIBRATE, kCalibrateTimeoutTicks));
+    //     // 弹舱机械暂未接线，测试同步带期间跳过 carriage_home / carriage_calibrate
+    //     // task->then(std::make_shared<CarriageAction>(
+    //     //     "carriage_home", carriage, CarriageType::HOME, kHomeTimeoutTicks));
+    //     // task->then(std::make_shared<CarriageAction>(
+    //     //     "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeoutTicks));
+    //     task->then(std::make_shared<TriggerServoAction>(
+    //         "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
+    //     return task;
+    // }
 
-    if (cmd == "dart-fire") {
-        auto task = std::make_shared<manager::Task>("dart-fire", "发射");
-        const bool can_fire = settings.dart_count <= 0
-                           || static_cast<int>(runtime_state.fire_count) < settings.dart_count;
+    // if (cmd == "dart-launch-prepare") {
+    //     auto task = std::make_shared<manager::Task>("dart-launch-prepare", "发射准备");
+    //     const int idx = static_cast<int>(runtime_state.fire_count);
+    //     const bool slot_ok = settings.configured() && idx >= 0 && idx < settings.dart_count;
+    //     // 弹舱机械暂未接线，测试同步带期间跳过 carriage_goto_current
+    //     // const int64_t target_encoder =
+    //     //     slot_ok ? settings.staypoints[static_cast<std::size_t>(idx)] : int64_t{0};
 
-        task->then(std::make_shared<manager::ConfigurationGuardAction>("darts_remaining", can_fire));
-        task->then(std::make_shared<TriggerServoAction>(
-            "trigger_free", trigger, /*lock=*/false, kFireSettleTicks));
-        task->then(std::make_shared<manager::FireCountIncrementAction>(
-            "fire_count_increment", runtime_state.fire_count));
-        return task;
-    }
+    //     task->then(std::make_shared<manager::ConfigurationGuardAction>(
+    //         "settings_and_slot_configured", slot_ok));
+    //     // task->then(std::make_shared<CarriageAction>(
+    //     //     "carriage_goto_current", carriage, CarriageType::GOTO, kMechanismTimeoutTicks,
+    //     //     target_encoder));
+    //     task->then(std::make_shared<TriggerServoAction>(
+    //         "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_down_to_trigger", belt, BeltType::PULL_TO_TRIGGER, kMechanismTimeoutTicks,
+    //         -std::abs(settings.belt_trigger_distance)));
+    //     task->then(std::make_shared<manager::DelayAction>("settle_delay", 200));
+    //     task->then(std::make_shared<TriggerServoAction>(
+    //         "trigger_lock", trigger, /*lock=*/true, kServoSettleTicks));
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_up_to_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
+    //     return task;
+    // }
 
-    if (cmd == "dart-launch-cancel") {
-        auto task = std::make_shared<manager::Task>("dart-launch-cancel", "取消发射");
-        // 对齐老镖架：先回到已知起点并下拉接住滑块，再释放扳机由同步带送回顶
-        task->then(std::make_shared<BeltAction>(
-            "belt_ensure_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
-        task->then(std::make_shared<BeltAction>(
-            "belt_down_to_catch", belt, BeltType::PULL_TO_TRIGGER, kMechanismTimeoutTicks,
-            -std::abs(settings.belt_trigger_distance)));
-        task->then(std::make_shared<manager::DelayAction>("settle_delay", 200));
-        task->then(std::make_shared<TriggerServoAction>(
-            "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
-        task->then(std::make_shared<BeltAction>(
-            "belt_up_to_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
-        return task;
-    }
+    // if (cmd == "dart-fire") {
+    //     auto task = std::make_shared<manager::Task>("dart-fire", "发射");
+    //     const bool can_fire = settings.dart_count <= 0
+    //                        || static_cast<int>(runtime_state.fire_count) < settings.dart_count;
 
-    if (cmd == "dart-chassis-zero-calibrate") {
-        auto task = std::make_shared<manager::Task>("dart-chassis-zero-calibrate", "底盘4z寻底标零");
-        task->then(std::make_shared<ChassisAction>(
-            "chassis_zero_calibrate", chassis, ChassisType::ZERO_CALIBRATE,
-            kChassisZeroTimeoutTicks));
-        return task;
-    }
+    //     task->then(std::make_shared<manager::ConfigurationGuardAction>("darts_remaining", can_fire));
+    //     task->then(std::make_shared<TriggerServoAction>(
+    //         "trigger_free", trigger, /*lock=*/false, kFireSettleTicks));
+    //     task->then(std::make_shared<manager::FireCountIncrementAction>(
+    //         "fire_count_increment", runtime_state.fire_count));
+    //     return task;
+    // }
 
-    if (cmd == "dart-chassis-level") {
-        auto task = std::make_shared<manager::Task>("dart-chassis-level", "底盘4z寻底并调平");
-        task->then(std::make_shared<ChassisAction>(
-            "chassis_zero_calibrate", chassis, ChassisType::ZERO_CALIBRATE,
-            kChassisZeroTimeoutTicks));
-        task->then(std::make_shared<ChassisAction>(
-            "chassis_level", chassis, ChassisType::LEVEL, kChassisLevelTimeoutTicks));
-        return task;
-    }
+    // if (cmd == "dart-launch-cancel") {
+    //     auto task = std::make_shared<manager::Task>("dart-launch-cancel", "取消发射");
+    //     // 对齐老镖架：先回到已知起点并下拉接住滑块，再释放扳机由同步带送回顶
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_ensure_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_down_to_catch", belt, BeltType::PULL_TO_TRIGGER, kMechanismTimeoutTicks,
+    //         -std::abs(settings.belt_trigger_distance)));
+    //     task->then(std::make_shared<manager::DelayAction>("settle_delay", 200));
+    //     task->then(std::make_shared<TriggerServoAction>(
+    //         "trigger_free", trigger, /*lock=*/false, kServoSettleTicks));
+    //     task->then(std::make_shared<BeltAction>(
+    //         "belt_up_to_top", belt, BeltType::RETURN_TO_STALL, kMechanismTimeoutTicks));
+    //     return task;
+    // }
+
+    // if (cmd == "dart-chassis-zero-calibrate") {
+    //     auto task = std::make_shared<manager::Task>("dart-chassis-zero-calibrate", "底盘4z寻底标零");
+    //     task->then(std::make_shared<ChassisAction>(
+    //         "chassis_zero_calibrate", chassis, ChassisType::ZERO_CALIBRATE,
+    //         kChassisZeroTimeoutTicks));
+    //     return task;
+    // }
+
+    // if (cmd == "dart-chassis-level") {
+    //     auto task = std::make_shared<manager::Task>("dart-chassis-level", "底盘4z寻底并调平");
+    //     task->then(std::make_shared<ChassisAction>(
+    //         "chassis_zero_calibrate", chassis, ChassisType::ZERO_CALIBRATE,
+    //         kChassisZeroTimeoutTicks));
+    //     task->then(std::make_shared<ChassisAction>(
+    //         "chassis_level", chassis, ChassisType::LEVEL, kChassisLevelTimeoutTicks));
+    //     return task;
+    // }
 
     if (cmd == "dart-carriage-home") {
         auto task = std::make_shared<manager::Task>("dart-carriage-home", "弹舱单独归零");
