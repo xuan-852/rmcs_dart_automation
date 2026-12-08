@@ -334,16 +334,21 @@ private:
         home_hit_encoder_ = rounded_div(home_sample_sum_, home_sample_count_);
         home_hit_valid_ = true;
         log_home_samples_summary();
+        if (param_back_off_distance_ <= 0) {
+            drive_hold();
+            return MechStatus::SUCCEEDED;
+        }
         begin_back_off(sample, HomePhase::kFinalBackOff);
         drive_velocity(param_back_off_velocity_);
         return MechStatus::BUSY;
     }
 
     void log_home_samples_summary() const {
+        const char* tail = param_back_off_distance_ <= 0 ? "holding at trigger" : "backing off";
         if (home_target_samples_ <= 1) {
             RCLCPP_INFO(
-                get_logger(), "[CarriageAction] switch hit at encoder=%ld, backing off",
-                static_cast<long>(home_hit_encoder_));
+                get_logger(), "[CarriageAction] switch hit at encoder=%ld, %s",
+                static_cast<long>(home_hit_encoder_), tail);
             return;
         }
 
@@ -361,9 +366,9 @@ private:
         RCLCPP_INFO(
             get_logger(),
             "[CarriageAction] multi_sample home hit: avg=%ld samples=[%s] spread=%ld retries=%u, "
-            "final back-off",
+            "%s",
             static_cast<long>(home_hit_encoder_), buf, static_cast<long>(spread),
-            home_retry_count_);
+            home_retry_count_, tail);
     }
 
     MechStatus run_home_sample_back_off() {
@@ -394,11 +399,14 @@ private:
     }
 
     MechStatus run_home_final_back_off() {
+        if (param_back_off_distance_ <= 0) {
+            drive_hold();
+            return MechStatus::SUCCEEDED;
+        }
         drive_velocity(param_back_off_velocity_);
         const int64_t current = *encoder_angle_;
         const int64_t moved = abs_diff(current, home_backoff_start_encoder_);
-        const int64_t target_dist =
-            param_back_off_distance_ >= 0 ? param_back_off_distance_ : -param_back_off_distance_;
+        const int64_t target_dist = param_back_off_distance_;
         if (moved >= target_dist) {
             drive_hold();
             if (*micro_switch_) {
