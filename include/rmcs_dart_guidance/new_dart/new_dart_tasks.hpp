@@ -10,11 +10,13 @@
 #include <rmcs_dart_guidance/msg/new_dart_action.hpp>
 
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <rclcpp/logging.hpp>
@@ -163,7 +165,7 @@ private:
     rmcs_executor::Component::InputInterface<Feedback> feedback_;
 };
 
-// 扳机舵机控制资源（0.0=1900us 释放/发射，1.0=2070us 锁住）
+// 扳机舵机控制资源（0.0=释放/发射，1.0=锁住；脉宽由 hardware 参数决定）
 class TriggerServoResource {
 public:
     explicit TriggerServoResource(
@@ -282,6 +284,7 @@ inline std::shared_ptr<manager::Task> make_task(
     using CarriageAction = SeqCommandAction<CarriageActionResource, CarriageType, int64_t>;
 
     constexpr uint64_t kHomeTimeoutTicks = 500000;
+    constexpr uint64_t kMechanismTimeoutTicks = 300000;
     constexpr uint64_t kCalibrateTimeoutTicks = 1000;
 
     // 单独调试 carriage 阶段暂时注释其余任务；恢复时取消注释即可
@@ -290,7 +293,6 @@ inline std::shared_ptr<manager::Task> make_task(
     // using BeltAction = SeqCommandAction<BeltActionResource, BeltType>;
     // using ChassisAction = SeqCommandAction<ChassisActionResource, ChassisType>;
 
-    // constexpr uint64_t kMechanismTimeoutTicks = 300000;
     // constexpr uint64_t kServoSettleTicks = 300;
     // constexpr uint64_t kFireSettleTicks = 500;
     // constexpr uint64_t kChassisZeroTimeoutTicks = 20000;
@@ -392,6 +394,21 @@ inline std::shared_ptr<manager::Task> make_task(
             "carriage_home", carriage, CarriageType::HOME, kHomeTimeoutTicks));
         task->then(std::make_shared<CarriageAction>(
             "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeoutTicks));
+        return task;
+    }
+
+    constexpr std::string_view kCarriageGotoPrefix = "dart-carriage-goto:";
+    if (cmd.starts_with(kCarriageGotoPrefix)) {
+        int64_t target_encoder = 0;
+        const std::string_view arg{cmd.data() + kCarriageGotoPrefix.size(),
+                                   cmd.size() - kCarriageGotoPrefix.size()};
+        const auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), target_encoder);
+        if (ec != std::errc{} || ptr != arg.data() + arg.size())
+            return nullptr;
+        auto task = std::make_shared<manager::Task>(cmd, "弹舱定点闭环测试");
+        task->then(std::make_shared<CarriageAction>(
+            "carriage_goto_test", carriage, CarriageType::GOTO, kMechanismTimeoutTicks,
+            target_encoder));
         return task;
     }
 

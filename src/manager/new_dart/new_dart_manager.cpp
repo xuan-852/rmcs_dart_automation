@@ -179,21 +179,20 @@ private:
 
     void recover() {
         const bool was_error = (runtime_state_.lifecycle_state == LifecycleState::ERROR);
+        if (current_task_) {
+            current_task_->cancel(ActionCancelReason::EXTERNAL_CANCEL);
+            current_task_.reset();
+        }
         task_queue_.clear();
-        current_task_.reset();
         first_tick_of_task_ = true;
         runtime_state_.fire_count = 0;
         runtime_state_.lifecycle_state = LifecycleState::IDLE;
         last_error_.clear();
         safe_stop_all();
 
-        if (auto init_task = make_task(
-                "dart-init", belt_, carriage_, chassis_, trigger_, runtime_state_, settings_)) {
-            task_queue_.push_back(std::move(init_task));
-            RCLCPP_INFO(
-                logger_, "[DartAgent] %s -> queued \"dart-init\"",
-                was_error ? "recovered from ERROR" : "re-init");
-        }
+        RCLCPP_INFO(
+            logger_, "[DartAgent] %s -> IDLE (ready for explicit init/home command)",
+            was_error ? "recovered from ERROR" : "reset");
     }
 
     void dispatch_next_task() {
