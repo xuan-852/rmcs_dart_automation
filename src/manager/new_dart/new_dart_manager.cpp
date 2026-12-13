@@ -59,10 +59,13 @@ public:
             settings_.staypoints[static_cast<std::size_t>(i)] = staypoint;
         }
         get_parameter_or("belt_trigger_distance", settings_.belt_trigger_distance, 0.0);
+        get_parameter_or(
+            "dart_init_carriage_park_rel", settings_.init_carriage_park_rel, int64_t{0});
 
         RCLCPP_INFO(
-            logger_, "[DartAgent] initialized (dart_count=%d, trigger_dist=%.3f)",
-            settings_.dart_count, settings_.belt_trigger_distance);
+            logger_, "[DartAgent] initialized (dart_count=%d, trigger_dist=%.3f, park_rel=%ld)",
+            settings_.dart_count, settings_.belt_trigger_distance,
+            static_cast<long>(settings_.init_carriage_park_rel));
     }
 
     DartAgent(const DartAgent&) = delete;

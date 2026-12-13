@@ -1,6 +1,5 @@
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -15,13 +14,17 @@ namespace rmcs_dart_guidance::v2 {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // DartAgentRemoteBridge
-//   新镖架三层遥控器桥（DR16 拨杆 + 调试 ROS 话题 → /dart/manager/command）：
+//   新镖架遥控器桥（DR16 拨杆 + 调试 ROS 话题 → /dart/manager/command）：
 //     - 左 UP   （手动层）：所有右档位均为手动控制，Bridge 发 "stop" 中止自动任务回 IDLE
-//     - 左 MID  （执行层）：切入时不主动触发；根据 bridge_mode 执行比赛动作或弹舱测试
+//     - 左 MID  （执行层）：同步带两段控制
+//         右 MID->DOWN → "dart-belt-down"（同步带下拉到扳机位）
+//         右 MID->UP   → "dart-belt-up"  （同步带推回顶位）
 //     - 左 DOWN （安全层）：
 //         DOWN + DOWN       → 急停（"cancel"，锁 ERROR + 硬件 NaN 断电）
 //         离开 DOWN+DOWN    → 解锁（"recover"，只清 ERROR 回 IDLE，不动电机）
-//         DOWN + (MID → UP) → 归零/初始化（match→dart-init；carriage_test→dart-carriage-home）
+//         DOWN + (MID → UP) → 初始化（"dart-init"：皮带+弹舱归零，弹舱停在离开关停靠位）
+//     - 话题调试通道（任何档位均可）：/carriage/goto:N、/carriage/home、
+//         /chassis/{calibrate,leveling}；左MID+右MID 旋钮DOWN按住3s = 4z 调平
 // ═════════════════════════════════════════════════════════════════════════════
 class DartAgentRemoteBridge
     : public rmcs_executor::Component
@@ -31,8 +34,6 @@ public:
         : Node(
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)) {
-        load_parameters();
-
         register_input("/remote/switch/left", switch_left_, false);
         register_input("/remote/switch/right", switch_right_, false);
         register_input("/remote/rotary_knob_switch", rotary_knob_switch_, false);
@@ -91,8 +92,6 @@ public:
     }
 
 private:
-    enum class BridgeMode { kMatch, kCarriageTest };
-
     static constexpr uint32_t kRotaryLevelHoldTicks = 3000;
 
     template <typename T, typename V>
@@ -103,43 +102,19 @@ private:
         RCLCPP_WARN(get_logger(), "Failed to fetch \"%s\". Set to UNKNOWN.", name);
     }
 
-    void load_parameters() {
-        std::string mode = "match";
-        get_parameter_or("bridge_mode", mode, std::string{"match"});
-        if (mode == "match") {
-            bridge_mode_ = BridgeMode::kMatch;
-        } else if (mode == "carriage_test") {
-            bridge_mode_ = BridgeMode::kCarriageTest;
-        } else {
-            RCLCPP_ERROR(
-                get_logger(),
-                "[DartAgentRemoteBridge] unknown bridge_mode=\"%s\" (expected match | carriage_test)",
-                mode.c_str());
-            throw std::invalid_argument("unknown bridge_mode: " + mode);
-        }
-
-        get_parameter_or("carriage_test_auto_return_on_mid", auto_return_on_mid_, true);
-    }
-
     void log_keymap() const {
-        RCLCPP_INFO(
-            get_logger(), "[DartAgentRemoteBridge] mode=%s, auto_return_on_mid=%s",
-            bridge_mode_ == BridgeMode::kMatch ? "match" : "carriage_test",
-            auto_return_on_mid_ ? "true" : "false");
+        RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] 键位：");
         RCLCPP_INFO(get_logger(), "  [左 UP  ] 手动层 : 摇杆手控（发 stop 中止自动任务回 IDLE）");
-        RCLCPP_INFO(get_logger(), "  [左 DOWN] 安全层 : 双下=急停 | 离开双下=解锁回IDLE | 右MID->UP=%s",
-            bridge_mode_ == BridgeMode::kMatch ? "dart-init" : "dart-carriage-home");
-        if (bridge_mode_ == BridgeMode::kMatch) {
-            RCLCPP_INFO(get_logger(), "  [左 MID ] 执行层 : 右MID->DOWN=准备/取消 | 右MID->UP=发射");
-        } else {
-            RCLCPP_INFO(
-                get_logger(),
-                "  [左 MID ] 测试层 : 右MID->UP=回上次目标 | 右MID->DOWN=回零(0) | "
-                "话题 /carriage/{home,goto}");
-        }
         RCLCPP_INFO(
             get_logger(),
-            "  [旋钮/话题] left/right=MID 旋钮DOWN按住3s=4z调平 | /chassis/{calibrate,leveling}");
+            "  [左 MID ] 执行层 : 右MID->DOWN=同步带下拉 | 右MID->UP=同步带回顶");
+        RCLCPP_INFO(
+            get_logger(),
+            "  [左 DOWN] 安全层 : 双下=急停 | 离开双下=解锁回IDLE | 右MID->UP=dart-init");
+        RCLCPP_INFO(
+            get_logger(),
+            "  [旋钮/话题] 左/右MID 旋钮DOWN按住3s=4z调平 | /carriage/{goto,home} | "
+            "/chassis/{calibrate,leveling}");
     }
 
     void process_switches(rmcs_msgs::Switch left, rmcs_msgs::Switch right) {
@@ -147,81 +122,56 @@ private:
 
         // 1. 双下急停：最高优先级，清除自动运行目标避免复电乱跑
         if (left == Switch::DOWN && right == Switch::DOWN) {
-            reset_auto_session(/*clear_goto_memory=*/true);
+            reset_auto_session();
             *command_output_ = "cancel";
             return;
         }
 
-        // 2. 手动层（左 UP）：中止自动任务（保留上次 GOTO 目标，便于 carriage_test 切回自动）
+        // 2. 手动层（左 UP）：中止自动任务
         if (left == Switch::UP) {
-            reset_auto_session(/*clear_goto_memory=*/false);
+            reset_auto_session();
             *command_output_ = "stop";
             return;
         }
 
         // 3. 遥控断联或上电首帧：只更新历史状态，不触发任何边沿
         if (is_link_lost_or_first_frame(left, right)) {
-            reset_auto_session(/*clear_goto_memory=*/true);
+            reset_auto_session();
             return;
         }
 
         // 4. 离开双下急停：仅解锁 ERROR 回 IDLE，绝不顺带自动跑电机
         if (prev_left_ == Switch::DOWN && prev_right_ == Switch::DOWN) {
-            reset_auto_session(/*clear_goto_memory=*/true);
+            reset_auto_session();
             emit_command("recover");
             return;
         }
 
-        // 5. 安全与标定层（左 DOWN）：仅处理 右 MID->UP 归零/初始化，屏蔽执行区指令
+        // 5. 安全与标定层（左 DOWN）：仅处理 右 MID->UP 初始化，屏蔽执行区指令
         if (left == Switch::DOWN) {
             rotary_hold_ticks_ = 0;
             if (prev_right_ == Switch::MIDDLE && right == Switch::UP) {
-                reset_auto_session(/*clear_goto_memory=*/true);
-                emit_command(
-                    bridge_mode_ == BridgeMode::kMatch ? "dart-init" : "dart-carriage-home");
+                reset_auto_session();
+                emit_command("dart-init");
             }
             return;
         }
 
-        // 6. 自动执行层（左 MIDDLE）
-        if (bridge_mode_ == BridgeMode::kMatch) {
-            if (handle_match_edges(right))
-                return;
-        } else if (handle_carriage_test_edges(right)) {
+        // 6. 执行层（左 MIDDLE）：同步带两段控制
+        if (handle_belt_edges(right))
             return;
-        }
 
         handle_debug_triggers(left, right);
     }
 
-    bool handle_match_edges(rmcs_msgs::Switch right) {
+    bool handle_belt_edges(rmcs_msgs::Switch right) {
         using rmcs_msgs::Switch;
         if (prev_right_ == Switch::MIDDLE && right == Switch::DOWN) {
-            prepare_armed_ = !prepare_armed_;
-            emit_command(prepare_armed_ ? "dart-launch-prepare" : "dart-launch-cancel");
+            emit_command("dart-belt-down");
             return true;
         }
         if (prev_right_ == Switch::MIDDLE && right == Switch::UP) {
-            prepare_armed_ = false;
-            emit_command("dart-fire");
-            return true;
-        }
-        return false;
-    }
-
-    bool handle_carriage_test_edges(rmcs_msgs::Switch right) {
-        using rmcs_msgs::Switch;
-        if (prev_left_ == Switch::UP && right == Switch::MIDDLE && auto_return_on_mid_
-            && has_carriage_goto_) {
-            emit_carriage_goto(last_carriage_goto_);
-            return true;
-        }
-        if (prev_right_ == Switch::MIDDLE && right == Switch::UP && has_carriage_goto_) {
-            emit_carriage_goto(last_carriage_goto_);
-            return true;
-        }
-        if (prev_right_ == Switch::MIDDLE && right == Switch::DOWN) {
-            emit_carriage_goto(0);
+            emit_command("dart-belt-up");
             return true;
         }
         return false;
@@ -229,13 +179,10 @@ private:
 
     void handle_debug_triggers(rmcs_msgs::Switch left, rmcs_msgs::Switch right) {
         if (carriage_goto_pending_.exchange(false, std::memory_order_acquire)) {
-            last_carriage_goto_ = pending_carriage_goto_target_.load(std::memory_order_relaxed);
-            has_carriage_goto_ = true;
-            emit_carriage_goto(last_carriage_goto_);
+            emit_carriage_goto(pending_carriage_goto_target_.load(std::memory_order_relaxed));
             return;
         }
         if (carriage_home_pending_.exchange(false, std::memory_order_relaxed)) {
-            has_carriage_goto_ = false;
             emit_command("dart-carriage-home");
             return;
         }
@@ -269,15 +216,12 @@ private:
         return rotary_hold_ticks_ == kRotaryLevelHoldTicks;
     }
 
-    void reset_auto_session(bool clear_goto_memory) {
-        prepare_armed_ = false;
+    void reset_auto_session() {
         rotary_hold_ticks_ = 0;
         chassis_zero_calibrate_pending_.store(false, std::memory_order_relaxed);
         chassis_level_pending_.store(false, std::memory_order_relaxed);
         carriage_home_pending_.store(false, std::memory_order_relaxed);
         carriage_goto_pending_.store(false, std::memory_order_relaxed);
-        if (clear_goto_memory)
-            has_carriage_goto_ = false;
     }
 
     void emit_carriage_goto(int64_t target) {
@@ -289,15 +233,9 @@ private:
         RCLCPP_INFO(get_logger(), "[DartAgentRemoteBridge] -> \"%s\"", command_output_->c_str());
     }
 
-    BridgeMode bridge_mode_{BridgeMode::kMatch};
-    bool auto_return_on_mid_{true};
-
     rmcs_msgs::Switch prev_left_{rmcs_msgs::Switch::UNKNOWN};
     rmcs_msgs::Switch prev_right_{rmcs_msgs::Switch::UNKNOWN};
-    bool prepare_armed_{false};
     uint32_t rotary_hold_ticks_{0};
-    int64_t last_carriage_goto_{0};
-    bool has_carriage_goto_{false};
 
     std::atomic_bool chassis_zero_calibrate_pending_{false};
     std::atomic_bool chassis_level_pending_{false};
