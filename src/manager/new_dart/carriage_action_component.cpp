@@ -35,6 +35,7 @@ public:
         register_input("/dart/carriage_action/command", command_input_, false);
         register_input("/dart/carriage_motor/encoder_angle", encoder_angle_, false);
         register_input("/dart/micro_switch", micro_switch_, false);
+        register_input("/dart/micro_switch/valid", micro_switch_valid_, false);
 
         register_output("/dart/carriage_motor/cmd_velocity", cmd_velocity_, 0.0);
         register_output("/dart/carriage_motor/cmd_target_encoder", cmd_target_encoder_, int64_t{0});
@@ -54,6 +55,8 @@ public:
         bind_or(command_input_, ActionCmd{}, "/dart/carriage_action/command");
         bind_or(encoder_angle_, int64_t{0}, "/dart/carriage_motor/encoder_angle");
         bind_or(micro_switch_, false, "/dart/micro_switch");
+        if (!micro_switch_valid_.ready())
+            micro_switch_valid_.make_and_bind_directly(true);
     }
 
     void update() override {
@@ -132,6 +135,11 @@ private:
 
     // ── HOME：若起点压着开关先退开释放 → 低速寻开关消抖锁存 → 按需退离 ──────
     MechStatus start_home() {
+        if (!*micro_switch_valid_) {
+            drive_hold();
+            RCLCPP_ERROR(get_logger(), "[CarriageAction] HOME rejected: micro switch feedback invalid");
+            return MechStatus::FAILED;
+        }
         home_switch_ticks_ = 0;
         home_hit_encoder_ = 0;
         home_hit_valid_ = false;
@@ -148,6 +156,11 @@ private:
     }
 
     MechStatus run_home() {
+        if (!*micro_switch_valid_) {
+            drive_hold();
+            RCLCPP_ERROR(get_logger(), "[CarriageAction] HOME aborted: micro switch feedback expired");
+            return MechStatus::FAILED;
+        }
         if (home_phase_ == HomePhase::kClearSwitch) {
             drive_velocity(back_off_velocity_);
             home_switch_ticks_ = *micro_switch_ ? 0 : (home_switch_ticks_ + 1);
@@ -284,6 +297,7 @@ private:
     InputInterface<ActionCmd> command_input_;
     InputInterface<int64_t> encoder_angle_;
     InputInterface<bool> micro_switch_;
+    InputInterface<bool> micro_switch_valid_;
 
     OutputInterface<double> cmd_velocity_;
     OutputInterface<int64_t> cmd_target_encoder_;

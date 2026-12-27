@@ -16,12 +16,13 @@ enum class BeltActionType : uint8_t {
     MOVE_REL = 5,         // 从当前角起相对位移（走梯形规划）
     CALIBRATE = 6,        // 标零脉冲（维持数 tick）
     PULL_TO_TRIGGER = 7,  // 分段下拉：低速过碰撞点 → 不断速加速 → 到底前减速
+    GOTO = 8,             // 走到相对软件零点的绝对目标角（需先 CALIBRATE 标定软件零点；成功后保持位置闭环）
 };
 
 struct BeltActionCommand {
     uint32_t seq{0};                       // 单调递增订单号，防止连发同指令状态误判
     BeltActionType type{BeltActionType::IDLE};
-    double distance{0.0};                  // MOVE_REL / PULL_TO_TRIGGER 有符号目标位移（rad）
+    double distance{0.0};                  // MOVE_REL/PULL_TO_TRIGGER 为相对位移；GOTO 为相对软件零点的目标角（rad）
     double velocity{0.0};                  // >0 时覆盖组件默认速度；<=0 用组件 yaml 默认值
     double torque_limit{0.0};              // >0 时覆盖组件默认力矩上限；<=0 用组件 yaml 默认值
     double approach_distance{0.0};         // >0 时覆盖碰撞切换距离（rad）
@@ -54,6 +55,22 @@ enum class ChassisActionType : uint8_t {
 struct ChassisActionCommand {
     uint32_t seq{0};
     ChassisActionType type{ChassisActionType::IDLE};
+};
+
+// 装填机构（LK 升降 + 挡镖 PWM 舵机）原子动作类型
+enum class FillingActionType : uint8_t {
+    IDLE = 0,
+    HOLD = 1,             // LK 速度 0 保持，挡镖舵机回挡镖位（故障安全态，防掉镖）
+    UP_TO_LIMIT = 2,      // LK 定速向上运行到上极限
+    DOWN_TO_LIMIT = 3,    // LK 定速向下运行到下极限（任务应先确保挡镖舵机在挡镖位）
+    SERVO_BLOCK = 4,      // 挡镖舵机到挡镖位（机械自分镖，不做精密下放时序）
+    SERVO_RELEASE = 5,    // 挡镖舵机到放平位（新镖自然滑入预装填位，第二支自然卡住排队）
+};
+
+struct FillingActionCommand {
+    uint32_t seq{0};
+    FillingActionType type{FillingActionType::IDLE};
+    double param{0.0};    // 可选速度覆盖（rad/s，>0 时覆盖 LK 速度默认参数）
 };
 
 // 机构执行组件回执（ack_seq 必须等于下发的 seq 才代表对应命令的状态）

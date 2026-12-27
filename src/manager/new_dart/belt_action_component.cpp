@@ -65,6 +65,9 @@ public:
         get_parameter_or("belt_load_torque_limit", param_load_torque_limit_, 6.0);
         get_parameter_or("belt_unload_torque_limit", param_unload_torque_limit_, 2.0);
         get_parameter_or("arrive_tolerance", param_arrive_tolerance_, 0.03);
+        int64_t goto_settle = 30;
+        get_parameter_or("goto_settle_ticks", goto_settle, int64_t{30});
+        goto_settle_ticks_ = static_cast<uint64_t>(std::max<int64_t>(1, goto_settle));
     }
 
     BeltActionComponent(const BeltActionComponent&) = delete;
@@ -147,6 +150,9 @@ private:
         case ActionType::PULL_TO_TRIGGER:
             return run_pull_to_trigger(cmd, is_new);
 
+        case ActionType::GOTO:
+            return run_goto(cmd, is_new);
+
         case ActionType::CALIBRATE:
             return run_calibrate(cmd, is_new);
         }
@@ -205,7 +211,7 @@ private:
 
         const auto [moved_l, moved_r] = moved_distances();
         if (std::max(moved_l, moved_r) >= std::abs(move_signed_distance_) - param_arrive_tolerance_) {
-            drive_hold(move_torque_limit_);
+            // 保持位置目标，由 TrapezoidPlanner 位置环继续托住负载
             return MechStatus::SUCCEEDED;
         }
         return MechStatus::BUSY;
@@ -229,18 +235,58 @@ private:
         drive_position(move_target_left_, move_target_right_, active_vel, move_torque_limit_);
 
         if (std::max(moved_l, moved_r) >= std::abs(move_signed_distance_) - param_arrive_tolerance_) {
-            drive_hold(move_torque_limit_);
+            // 保持位置目标，由 TrapezoidPlanner 位置环继续托住负载
             return MechStatus::SUCCEEDED;
         }
         return MechStatus::BUSY;
     }
 
     // ── 动作：标零（记录软件虚拟零点 + 通知下层同步控制器对齐零点）─────────
+    MechStatus run_goto(const ActionCmd& cmd, bool is_new) {
+        if (!zero_calibrated_) {
+            drive_velocity(0.0, param_unload_torque_limit_);
+            RCLCPP_ERROR_THROTTLE(
+                get_logger(), *get_clock(), 2000, "[BeltAction] GOTO rejected: zero not calibrated");
+            return MechStatus::FAILED;
+        }
+        if (is_new) {
+            if (!std::isfinite(cmd.distance)) {
+                drive_velocity(0.0, param_unload_torque_limit_);
+                RCLCPP_ERROR(get_logger(), "[BeltAction] invalid GOTO target=%.4f", cmd.distance);
+                return MechStatus::FAILED;
+            }
+            goto_target_left_ = calib_left_zero_offset_ + cmd.distance;
+            goto_target_right_ = calib_right_zero_offset_ + cmd.distance;
+            const double dir = (goto_target_left_ - *left_angle_) >= 0.0 ? 1.0 : -1.0;
+            const double default_vel = dir >= 0.0 ? param_up_velocity_ : param_down_velocity_;
+            goto_vel_limit_ = pick_positive(cmd.velocity, default_vel);
+            goto_torque_limit_ = pick_positive(cmd.torque_limit, param_load_torque_limit_);
+            goto_settle_count_ = 0;
+        }
+
+        drive_position(
+            goto_target_left_, goto_target_right_, std::abs(goto_vel_limit_), goto_torque_limit_);
+
+        const bool left_ok =
+            std::abs(*left_angle_ - goto_target_left_) <= param_arrive_tolerance_;
+        const bool right_ok =
+            std::abs(*right_angle_ - goto_target_right_) <= param_arrive_tolerance_;
+        goto_settle_count_ = (left_ok && right_ok) ? (goto_settle_count_ + 1) : 0;
+        if (goto_settle_count_ >= goto_settle_ticks_) {
+            RCLCPP_INFO(
+                get_logger(), "[BeltAction] GOTO settled: rel=%.4f target=(%.4f, %.4f)",
+                cmd.distance, goto_target_left_, goto_target_right_);
+            return MechStatus::SUCCEEDED;
+        }
+        return MechStatus::BUSY;
+    }
+
     MechStatus run_calibrate(const ActionCmd& cmd, bool is_new) {
         if (is_new) {
             calib_torque_limit_ = pick_positive(cmd.torque_limit, param_homing_torque_limit_);
             calib_left_zero_offset_ = *left_angle_;
             calib_right_zero_offset_ = *right_angle_;
+            zero_calibrated_ = true;
         }
 
         const bool finished = active_ticks_ >= kCalibrateHoldTicks;
@@ -320,10 +366,19 @@ private:
     double pull_approach_distance_{13.0};
     double pull_approach_velocity_{3.0};
 
+    // ── GOTO（相对软件零点目标角）与到位判稳状态 ──────────────────────────────
+    double goto_target_left_{0.0};
+    double goto_target_right_{0.0};
+    double goto_vel_limit_{10.0};
+    double goto_torque_limit_{6.0};
+    uint64_t goto_settle_count_{0};
+    uint64_t goto_settle_ticks_{30};
+
     // ── 软件虚拟零点 ────────────────────────────────────────────────────────
     double calib_torque_limit_{0.0};
     double calib_left_zero_offset_{0.0};
     double calib_right_zero_offset_{0.0};
+    bool zero_calibrated_{false};
 
     // ── 输入接口 ────────────────────────────────────────────────────────────
     InputInterface<ActionCmd> command_input_;

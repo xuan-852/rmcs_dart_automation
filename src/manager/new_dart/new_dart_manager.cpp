@@ -2,6 +2,7 @@
 #include "manager/runtime/task.hpp"
 #include <rmcs_dart_guidance/new_dart/new_dart_tasks.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -37,9 +38,10 @@ public:
               create_partner_component<CommandComponent>(get_component_name() + "_command"))
         , belt_(*this, *command_component_, "/dart/belt_action")
         , carriage_(*this, *command_component_, "/dart/carriage_action")
+        , filling_(*this, *command_component_, "/dart/filling_action")
         , chassis_(*this, *command_component_, "/dart/chassis_action")
         , trigger_(*command_component_, "/dart/trigger_servo") {
-            
+
         // ── 1. 注册输入与状态输出 ───────────────────────────────────────────
         register_input("/dart/manager/command", command_input_, false);
 
@@ -61,6 +63,25 @@ public:
         get_parameter_or("belt_trigger_distance", settings_.belt_trigger_distance, 0.0);
         get_parameter_or(
             "dart_init_carriage_park_rel", settings_.init_carriage_park_rel, int64_t{0});
+        get_parameter_or("belt_bottom_angle", settings_.belt_bottom_angle, -45.0);
+        get_parameter_or("belt_above_lk_angle", settings_.belt_above_lk_angle, -20.0);
+        get_parameter_or("filling_enabled", settings_.filling_enabled, true);
+
+        int64_t slide_delay = 800;
+        int64_t lock_settle = 300;
+        int64_t fire_settle = 500;
+        int64_t home_timeout = 60000;
+        int64_t action_timeout = 30000;
+        get_parameter_or("filling_slide_delay_ticks", slide_delay, int64_t{800});
+        get_parameter_or("trigger_lock_settle_ticks", lock_settle, int64_t{300});
+        get_parameter_or("trigger_fire_settle_ticks", fire_settle, int64_t{500});
+        get_parameter_or("home_timeout_ticks", home_timeout, int64_t{60000});
+        get_parameter_or("action_timeout_ticks", action_timeout, int64_t{30000});
+        settings_.filling_slide_delay_ticks = std::max<int64_t>(0, slide_delay);
+        settings_.trigger_lock_settle_ticks = static_cast<uint64_t>(std::max<int64_t>(0, lock_settle));
+        settings_.trigger_fire_settle_ticks = static_cast<uint64_t>(std::max<int64_t>(0, fire_settle));
+        settings_.home_timeout_ticks = static_cast<uint64_t>(std::max<int64_t>(1, home_timeout));
+        settings_.action_timeout_ticks = static_cast<uint64_t>(std::max<int64_t>(1, action_timeout));
 
         RCLCPP_INFO(
             logger_, "[DartAgent] initialized (dart_count=%d, trigger_dist=%.3f, park_rel=%ld)",
@@ -78,6 +99,7 @@ public:
     void before_updating() override {
         belt_.bind_optional(logger_);
         carriage_.bind_optional(logger_);
+        filling_.bind_optional(logger_);
         chassis_.bind_optional(logger_);
 
         if (!command_input_.ready()) {
@@ -150,7 +172,7 @@ private:
         }
 
         auto task = make_task(
-            command, belt_, carriage_, chassis_, trigger_, runtime_state_, settings_);
+            command, belt_, carriage_, filling_, chassis_, trigger_, runtime_state_, settings_);
         if (!task) {
             last_error_ = "unknown command: " + command;
             RCLCPP_ERROR(logger_, "[DartAgent] unknown command \"%s\"", command.c_str());
@@ -244,6 +266,7 @@ private:
     void safe_stop_all() {
         belt_.safe_stop();
         carriage_.safe_stop();
+        filling_.safe_stop();
         chassis_.safe_stop();
     }
 
@@ -259,6 +282,7 @@ private:
     std::shared_ptr<CommandComponent> command_component_;
     BeltActionResource belt_;
     CarriageActionResource carriage_;
+    FillingActionResource filling_;
     ChassisActionResource chassis_;
     TriggerServoResource trigger_;
 

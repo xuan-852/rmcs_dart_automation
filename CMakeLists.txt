@@ -111,6 +111,28 @@ pluginlib_export_plugin_description_file(
   rmcs_executor plugins.xml
 )
 
+if(BUILD_TESTING
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../rmcs_core/src/controller/dart/filling_new_controller.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../rmcs_executor/src/executor.hpp")
+    enable_testing()
+    add_executable(new_dart_actions_test tests/new_dart_actions_test.cpp)
+    target_include_directories(new_dart_actions_test PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/../rmcs_core/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/../rmcs_executor/src
+    )
+    ament_target_dependencies(new_dart_actions_test
+      rclcpp
+      rmcs_executor
+      rmcs_msgs
+      pluginlib
+    )
+    target_link_libraries(new_dart_actions_test ${rclcpp_LIBRARIES} ${rmcs_executor_LIBRARIES})
+    add_test(NAME new_dart_actions COMMAND new_dart_actions_test --ros-args -p update_rate:=5000.0)
+    set_tests_properties(new_dart_actions PROPERTIES TIMEOUT 30)
+endif()
+
 ament_export_include_directories(include)
 ament_export_dependencies(rclcpp rmcs_executor rmcs_msgs)
 

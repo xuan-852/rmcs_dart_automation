@@ -3,12 +3,16 @@
 #include <string>
 #include <string_view>
 
+#include <mutex>
+#include <utility>
+
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rmcs_executor/component.hpp>
 #include <rmcs_msgs/switch.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int64.hpp>
+#include <std_msgs/msg/string.hpp>
 
 namespace rmcs_dart_guidance::v2 {
 
@@ -64,6 +68,12 @@ public:
                 pending_carriage_goto_target_.store(msg->data, std::memory_order_relaxed);
                 carriage_goto_pending_.store(true, std::memory_order_release);
             });
+        agent_command_subscription_ = this->create_subscription<std_msgs::msg::String>(
+            "/dart/agent/command", rclcpp::QoS{10},
+            [this](std_msgs::msg::String::UniquePtr msg) {
+                std::lock_guard<std::mutex> lock(pending_cmd_mutex_);
+                pending_external_cmd_ = msg->data;
+            });
     }
 
     DartAgentRemoteBridge(const DartAgentRemoteBridge&) = delete;
@@ -86,6 +96,17 @@ public:
 
         *command_output_ = std::string{};
         process_switches(left, right);
+
+        // 台架 ROS 字符串命令优先于单帧拨杆输出；发一帧后下一帧自动恢复空串以便重复触发同命令
+        {
+            std::lock_guard<std::mutex> lock(pending_cmd_mutex_);
+            if (!pending_external_cmd_.empty()) {
+                *command_output_ = pending_external_cmd_;
+                RCLCPP_INFO(
+                    get_logger(), "[DartAgentRemoteBridge] ROS -> \"%s\"", command_output_->c_str());
+                pending_external_cmd_.clear();
+            }
+        }
 
         prev_left_ = left;
         prev_right_ = right;
@@ -251,6 +272,10 @@ private:
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr leveling_subscription_;
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr carriage_home_subscription_;
     rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr carriage_goto_subscription_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr agent_command_subscription_;
+
+    std::mutex pending_cmd_mutex_;
+    std::string pending_external_cmd_;
 
     OutputInterface<std::string> command_output_;
 };
