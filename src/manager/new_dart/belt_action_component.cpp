@@ -250,13 +250,13 @@ private:
             return MechStatus::FAILED;
         }
         if (is_new) {
-            if (!std::isfinite(cmd.distance)) {
+            if (!std::isfinite(cmd.target_angle)) {
                 drive_velocity(0.0, param_unload_torque_limit_);
-                RCLCPP_ERROR(get_logger(), "[BeltAction] invalid GOTO target=%.4f", cmd.distance);
+                RCLCPP_ERROR(get_logger(), "[BeltAction] invalid GOTO target=%.4f", cmd.target_angle);
                 return MechStatus::FAILED;
             }
-            goto_target_left_ = calib_left_zero_offset_ + cmd.distance;
-            goto_target_right_ = calib_right_zero_offset_ + cmd.distance;
+            goto_target_left_ = calib_left_zero_offset_ + cmd.target_angle;
+            goto_target_right_ = calib_right_zero_offset_ + cmd.target_angle;
             const double dir = (goto_target_left_ - *left_angle_) >= 0.0 ? 1.0 : -1.0;
             const double default_vel = dir >= 0.0 ? param_up_velocity_ : param_down_velocity_;
             goto_vel_limit_ = pick_positive(cmd.velocity, default_vel);
@@ -275,7 +275,7 @@ private:
         if (goto_settle_count_ >= goto_settle_ticks_) {
             RCLCPP_INFO(
                 get_logger(), "[BeltAction] GOTO settled: rel=%.4f target=(%.4f, %.4f)",
-                cmd.distance, goto_target_left_, goto_target_right_);
+                cmd.target_angle, goto_target_left_, goto_target_right_);
             return MechStatus::SUCCEEDED;
         }
         return MechStatus::BUSY;

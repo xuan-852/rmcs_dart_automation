@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -13,12 +14,25 @@
 namespace rmcs_dart_guidance::v2 {
 
 // ═════════════════════════════════════════════════════════════════════════════
-// FillingActionComponent
-//   装填机构原子动作组件（两颗 LK MG4005 升降 + 挡镖 PWM 舵机）：
-//     - UP_TO_LIMIT / DOWN_TO_LIMIT：定速到限位（起步宽限 + 速度/力矩堵转确认，任一堵转两侧同停）
-//     - HOLD                        ：LK 速度 0 保持，挡镖舵机回挡镖位（安全防掉镖）
-//     - SERVO_BLOCK / SERVO_RELEASE ：挡镖舵机写挡镖/放平目标（机械自分镖，不做精密下放时序）
-//   经伴生 CommandComponent 输出给薄 FillingNewController，保证拓扑单向、按 seq 回执。
+// FillingActionComponent（装填原子动作执行组件：每个动作只写自己的设备端口）
+//
+//   输入接口：
+//     /dart/filling_action/command              FillingActionCommand  订单号 seq + 动作类型
+//     /dart/filling_lift/{left,right}_motor/{velocity,torque}  double  LK 速度/力矩反馈
+//
+//   输出接口（经伴生 CommandComponent 发出，避免拓扑成环）：
+//     /dart/filling_lift/cmd_velocity           double  LK 目标速度（NaN 表示零电流）
+//     /dart/filling_servo/cmd_value             double  挡镖舵机目标 [0,1]（1=挡镖，0=放平）
+//     /dart/filling_action/feedback             ActionFeedback        回执 ack_seq + status
+//
+//   各动作写的端口一览（未列出的端口保持不变）：
+//     IDLE            : 不写任何端口（上电初值 LK=NaN、舵机=1.0 挡镖）
+//     HOLD            : 只写 LK cmd_velocity=0（停车）
+//     SAFE_HOLD       : 写 LK cmd_velocity=0 且 舵机 cmd_value=1.0（故障安全态，仅 safe_stop 用）
+//     UP_TO_LIMIT     : 只写 LK 定速上行，到限位后写 LK=0
+//     DOWN_TO_LIMIT   : 只写 LK 定速下行，到限位后写 LK=0（要挡镖需在任务里显式先写 SERVO_BLOCK）
+//     SERVO_BLOCK     : 只写挡镖舵机 cmd_value=1.0，等 servo_settle_ticks 后成功
+//     SERVO_RELEASE   : 只写挡镖舵机 cmd_value=0.0，等 servo_settle_ticks 后成功
 // ═════════════════════════════════════════════════════════════════════════════
 class FillingActionComponent
     : public rmcs_executor::Component
@@ -42,34 +56,13 @@ public:
         register_input("/dart/filling_lift/right_motor/torque", right_torque_, false);
 
         command_component_->register_output(
-            "/dart/filling_lift/left_motor/cmd_velocity", left_cmd_velocity_, 0.0);
+            "/dart/filling_lift/cmd_velocity", cmd_lk_velocity_, kNan);
         command_component_->register_output(
-            "/dart/filling_lift/right_motor/cmd_velocity", right_cmd_velocity_, 0.0);
-        command_component_->register_output(
-            "/dart/filling_lift/cmd_torque_limit", cmd_torque_limit_, 1.2);
-        command_component_->register_output(
-            "/dart/filling_servo/cmd_value", servo_cmd_value_, 1.0);
+            "/dart/filling_servo/cmd_value", cmd_servo_value_, 1.0);
 
         register_output("/dart/filling_action/feedback", feedback_output_, Feedback{});
 
-        get_parameter_or("lk_up_speed", lk_up_speed_, 2.0);
-        get_parameter_or("lk_down_speed", lk_down_speed_, 2.0);
-        get_parameter_or("lk_direction_sign", lk_direction_sign_, 1.0);
-        get_parameter_or("lk_torque_limit", lk_torque_limit_, 1.2);
-        get_parameter_or("stall_velocity_threshold", stall_velocity_threshold_, 0.1);
-        get_parameter_or("stall_torque_threshold", stall_torque_threshold_, 0.2);
-        int64_t stall_confirm = 100;
-        get_parameter_or("stall_confirm_ticks", stall_confirm, int64_t{100});
-        stall_confirm_ticks_ = static_cast<uint64_t>(std::max<int64_t>(1, stall_confirm));
-        int64_t stall_grace = 300;
-        get_parameter_or("stall_grace_ticks", stall_grace, int64_t{300});
-        stall_grace_ticks_ = static_cast<uint64_t>(std::max<int64_t>(0, stall_grace));
-        int64_t servo_settle = 100;
-        get_parameter_or("servo_settle_ticks", servo_settle, int64_t{100});
-        servo_settle_ticks_ = static_cast<uint64_t>(std::max<int64_t>(0, servo_settle));
-
-        lk_torque_limit_ = std::max(std::abs(lk_torque_limit_), 1e-3);
-        *cmd_torque_limit_ = lk_torque_limit_;
+        load_parameters();
     }
 
     FillingActionComponent(const FillingActionComponent&) = delete;
@@ -99,9 +92,8 @@ public:
             ++active_ticks_;
         }
 
-        if (is_new || status_ == MechStatus::BUSY) {
+        if (is_new || status_ == MechStatus::BUSY)
             status_ = dispatch_action(cmd, is_new);
-        }
 
         *feedback_output_ = Feedback{active_seq_, status_};
     }
@@ -123,80 +115,91 @@ private:
     MechStatus dispatch_action(const ActionCmd& cmd, bool is_new) {
         switch (active_type_) {
         case ActionType::IDLE:
-            drive_lk_stop();
             return MechStatus::IDLE;
 
         case ActionType::HOLD:
-            drive_lk_stop();
-            *servo_cmd_value_ = 1.0;
+            *cmd_lk_velocity_ = 0.0;
+            return MechStatus::SUCCEEDED;
+
+        case ActionType::SAFE_HOLD:
+            *cmd_lk_velocity_ = 0.0;
+            *cmd_servo_value_ = 1.0;
             return MechStatus::SUCCEEDED;
 
         case ActionType::UP_TO_LIMIT:
-            return run_to_limit(lk_up_speed_, true, cmd.param, is_new);
+            return run_to_limit(true, is_new);
 
         case ActionType::DOWN_TO_LIMIT:
-            return run_to_limit(lk_down_speed_, false, cmd.param, is_new);
+            return run_to_limit(false, is_new);
 
         case ActionType::SERVO_BLOCK:
-            drive_lk_stop();
-            *servo_cmd_value_ = 1.0;
+            *cmd_servo_value_ = 1.0;
             return active_ticks_ >= servo_settle_ticks_ ? MechStatus::SUCCEEDED
                                                        : MechStatus::BUSY;
 
         case ActionType::SERVO_RELEASE:
-            drive_lk_stop();
-            *servo_cmd_value_ = 0.0;
+            *cmd_servo_value_ = 0.0;
             return active_ticks_ >= servo_settle_ticks_ ? MechStatus::SUCCEEDED
                                                        : MechStatus::BUSY;
         }
         return MechStatus::IDLE;
     }
 
-    MechStatus run_to_limit(double default_speed, bool upward, double override_speed, bool is_new) {
+    MechStatus run_to_limit(bool upward, bool is_new) {
         if (is_new) {
-            const double speed = (std::isfinite(override_speed) && override_speed > 0.0)
-                                     ? override_speed
-                                     : std::abs(default_speed);
+            const double speed = std::abs(upward ? lk_up_speed_ : lk_down_speed_);
             active_velocity_ = lk_direction_sign_ * (upward ? speed : -speed);
             stall_ticks_ = 0;
         }
 
-        drive_lk_velocity(active_velocity_, lk_torque_limit_);
+        *cmd_lk_velocity_ = active_velocity_;
 
-        if (active_ticks_ >= stall_grace_ticks_) {
-            const double l_v = std::abs(*left_velocity_);
-            const double r_v = std::abs(*right_velocity_);
-            const double l_t = std::abs(*left_torque_);
-            const double r_t = std::abs(*right_torque_);
-            const bool l_stall =
-                l_v < stall_velocity_threshold_ && l_t > stall_torque_threshold_;
-            const bool r_stall =
-                r_v < stall_velocity_threshold_ && r_t > stall_torque_threshold_;
+        if (active_ticks_ < stall_grace_ticks_)
+            return MechStatus::BUSY;
 
-            stall_ticks_ = (l_stall || r_stall) ? (stall_ticks_ + 1) : 0;
-            if (stall_ticks_ >= stall_confirm_ticks_) {
-                drive_lk_stop();
-                RCLCPP_INFO(
-                    get_logger(), "[FillingAction] %s reached limit (stall confirmed)",
-                    upward ? "UP_TO_LIMIT" : "DOWN_TO_LIMIT");
-                return MechStatus::SUCCEEDED;
-            }
-        }
-        return MechStatus::BUSY;
+        const double left_vel = std::abs(*left_velocity_);
+        const double right_vel = std::abs(*right_velocity_);
+        const double left_tq = std::abs(*left_torque_);
+        const double right_tq = std::abs(*right_torque_);
+        const bool left_stall =
+            left_vel < stall_velocity_threshold_ && left_tq > stall_torque_threshold_;
+        const bool right_stall =
+            right_vel < stall_velocity_threshold_ && right_tq > stall_torque_threshold_;
+
+        // 任一电机先堵转即两侧一起停，避免平台被单侧拉着歪斜
+        stall_ticks_ = (left_stall || right_stall) ? (stall_ticks_ + 1) : 0;
+        if (stall_ticks_ < stall_confirm_ticks_)
+            return MechStatus::BUSY;
+
+        *cmd_lk_velocity_ = 0.0;
+        RCLCPP_INFO(
+            get_logger(), "[FillingAction] %s reached limit",
+            upward ? "UP_TO_LIMIT" : "DOWN_TO_LIMIT");
+        return MechStatus::SUCCEEDED;
     }
 
-    void drive_lk_velocity(double velocity, double torque_limit) {
-        *left_cmd_velocity_ = velocity;
-        *right_cmd_velocity_ = velocity;
-        *cmd_torque_limit_ = std::abs(torque_limit);
+    void load_parameters() {
+        get_parameter_or("lk_up_speed", lk_up_speed_, 2.0);
+        get_parameter_or("lk_down_speed", lk_down_speed_, 2.0);
+        get_parameter_or("lk_direction_sign", lk_direction_sign_, 1.0);
+        get_parameter_or("stall_velocity_threshold", stall_velocity_threshold_, 0.1);
+        get_parameter_or("stall_torque_threshold", stall_torque_threshold_, 0.2);
+        int64_t stall_confirm = 100;
+        get_parameter_or("stall_confirm_ticks", stall_confirm, int64_t{100});
+        stall_confirm_ticks_ = static_cast<uint64_t>(std::max<int64_t>(1, stall_confirm));
+        int64_t stall_grace = 300;
+        get_parameter_or("stall_grace_ticks", stall_grace, int64_t{300});
+        stall_grace_ticks_ = static_cast<uint64_t>(std::max<int64_t>(0, stall_grace));
+        int64_t servo_settle = 100;
+        get_parameter_or("servo_settle_ticks", servo_settle, int64_t{100});
+        servo_settle_ticks_ = static_cast<uint64_t>(std::max<int64_t>(0, servo_settle));
     }
 
-    void drive_lk_stop() { drive_lk_velocity(0.0, lk_torque_limit_); }
+    static constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 
     double lk_up_speed_{2.0};
     double lk_down_speed_{2.0};
     double lk_direction_sign_{1.0};
-    double lk_torque_limit_{1.2};
     double stall_velocity_threshold_{0.1};
     double stall_torque_threshold_{0.2};
     uint64_t stall_confirm_ticks_{100};
@@ -213,15 +216,9 @@ private:
     MechStatus status_{MechStatus::IDLE};
 
     InputInterface<ActionCmd> command_input_;
-    InputInterface<double> left_velocity_;
-    InputInterface<double> right_velocity_;
-    InputInterface<double> left_torque_;
-    InputInterface<double> right_torque_;
+    InputInterface<double> left_velocity_, right_velocity_, left_torque_, right_torque_;
 
-    OutputInterface<double> left_cmd_velocity_;
-    OutputInterface<double> right_cmd_velocity_;
-    OutputInterface<double> cmd_torque_limit_;
-    OutputInterface<double> servo_cmd_value_;
+    OutputInterface<double> cmd_lk_velocity_, cmd_servo_value_;
     OutputInterface<Feedback> feedback_output_;
 };
 

@@ -38,7 +38,7 @@ inline manager::ActionStatus check_action_feedback(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 1. 新镖架转接资源（对接各原子动作执行组件）
+// 1. 动作组件命令/回执接口的资源封装（每个资源只包一组 command + feedback）
 // ═════════════════════════════════════════════════════════════════════════════
 
 class BeltActionResource {
@@ -60,16 +60,29 @@ public:
     void bind_optional(const rclcpp::Logger& logger) {
         if (!feedback_.ready()) {
             feedback_.make_and_bind_directly(Feedback{});
-            RCLCPP_WARN(logger, "Failed to fetch \"/dart/belt_action/feedback\". Set to IDLE.");
+            RCLCPP_WARN(logger, "Failed to fetch belt action feedback. Set to IDLE.");
         }
     }
 
     uint32_t request(Type type, double distance = 0.0) {
-        *command_ = Cmd{++seq_, type, distance, 0.0, 0.0};
-        return seq_;
+        Cmd cmd{};
+        cmd.seq = ++seq_;
+        cmd.type = type;
+        cmd.distance = distance;
+        *command_ = cmd;
+        return cmd.seq;
     }
 
-    // 故障/中止：同步带原地零速刹住（双下急停由硬件层 NaN 断电）
+    // GOTO：以顶部标定软件零点为基准的目标角度（rad，向下为负）
+    uint32_t request_goto(double target_angle) {
+        Cmd cmd{};
+        cmd.seq = ++seq_;
+        cmd.type = Type::GOTO;
+        cmd.target_angle = target_angle;
+        *command_ = cmd;
+        return cmd.seq;
+    }
+
     void safe_stop() { request(Type::HOLD); }
 
     manager::ActionStatus check(uint32_t req_seq) const {
@@ -101,8 +114,7 @@ public:
     void bind_optional(const rclcpp::Logger& logger) {
         if (!feedback_.ready()) {
             feedback_.make_and_bind_directly(Feedback{});
-            RCLCPP_WARN(
-                logger, "Failed to fetch \"/dart/carriage_action/feedback\". Set to IDLE.");
+            RCLCPP_WARN(logger, "Failed to fetch carriage action feedback. Set to IDLE.");
         }
     }
 
@@ -142,17 +154,17 @@ public:
     void bind_optional(const rclcpp::Logger& logger) {
         if (!feedback_.ready()) {
             feedback_.make_and_bind_directly(Feedback{});
-            RCLCPP_WARN(logger, "Failed to fetch \"/dart/filling_action/feedback\". Set to IDLE.");
+            RCLCPP_WARN(logger, "Failed to fetch filling action feedback. Set to IDLE.");
         }
     }
 
-    uint32_t request(Type type, double param = 0.0) {
-        *command_ = Cmd{++seq_, type, param};
+    uint32_t request(Type type) {
+        *command_ = Cmd{++seq_, type};
         return seq_;
     }
 
-    // 故障/急停：LK 停住、挡镖舵机回挡镖位防掉镖
-    void safe_stop() { request(Type::HOLD); }
+    // 故障安全停：LK 停住 + 挡镖舵机回挡镖位（对应明确的 SAFE_HOLD 动作）
+    void safe_stop() { request(Type::SAFE_HOLD); }
 
     manager::ActionStatus check(uint32_t req_seq) const {
         return check_action_feedback(*feedback_, req_seq);
@@ -183,13 +195,11 @@ public:
     void bind_optional(const rclcpp::Logger& logger) {
         if (!feedback_.ready()) {
             feedback_.make_and_bind_directly(Feedback{});
-            RCLCPP_WARN(
-                logger, "Failed to fetch \"/dart/chassis_action/feedback\". Set to IDLE.");
+            RCLCPP_WARN(logger, "Failed to fetch chassis action feedback. Set to IDLE.");
         }
     }
 
-    uint32_t request(Type type, double unused = 0.0) {
-        (void)unused;
+    uint32_t request(Type type) {
         *command_ = Cmd{++seq_, type};
         return seq_;
     }
@@ -206,7 +216,7 @@ private:
     rmcs_executor::Component::InputInterface<Feedback> feedback_;
 };
 
-// 扳机舵机控制资源（0.0=触发释放，1.0=扣上锁住；脉宽由硬件参数决定）
+// 扳机舵机控制资源（0.0=触发释放，1.0=扣上锁止）
 class TriggerServoResource {
 public:
     explicit TriggerServoResource(
@@ -214,14 +224,134 @@ public:
         cmd_comp.register_output(prefix + "/cmd_value", cmd_value_, 1.0);
     }
 
-    TriggerServoResource(const TriggerServoResource&) = delete;
-    TriggerServoResource& operator=(const TriggerServoResource&) = delete;
-
     void set_free() { *cmd_value_ = 0.0; }
     void set_lock() { *cmd_value_ = 1.0; }
 
 private:
     rmcs_executor::Component::OutputInterface<double> cmd_value_;
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. 任务用的显式动作单元（名字直接说明作用，参数含义不混用）
+// ═════════════════════════════════════════════════════════════════════════════
+
+// 带序号指令通用检查的小工具基类（统一处理回执、超时和失败/取消安全停）
+class ActionWithTimeout : public manager::IAction {
+public:
+    ActionWithTimeout(std::string name, uint64_t timeout_ticks)
+        : IAction(std::move(name))
+        , timeout_ticks_(timeout_ticks) {}
+
+    manager::ActionStatus update() override {
+        const auto status = check_feedback();
+        if (status == manager::ActionStatus::SUCCESS)
+            return manager::ActionStatus::SUCCESS;
+        if (status == manager::ActionStatus::FAILURE)
+            return fail(manager::ActionFailureReason::DEPENDENCY_FAILURE);
+        if (timeout_ticks_ > 0 && elapsed_ticks() >= timeout_ticks_)
+            return fail(manager::ActionFailureReason::TIMEOUT);
+        return manager::ActionStatus::RUNNING;
+    }
+
+    void on_failure() override { safe_stop(); }
+
+    void on_cancel(manager::ActionCancelReason reason) override {
+        if (reason != manager::ActionCancelReason::NORMAL_COMPLETION)
+            safe_stop();
+    }
+
+private:
+    virtual manager::ActionStatus check_feedback() const = 0;
+    virtual void safe_stop() = 0;
+
+    uint64_t timeout_ticks_;
+};
+
+class BeltCommandAction final : public ActionWithTimeout {
+public:
+    BeltCommandAction(
+        std::string name, BeltActionResource& belt,
+        rmcs_dart_guidance::msg::BeltActionType type, uint64_t timeout_ticks,
+        double distance = 0.0)
+        : ActionWithTimeout(std::move(name), timeout_ticks)
+        , belt_(belt)
+        , type_(type)
+        , distance_(distance) {}
+
+    void on_enter() override { req_seq_ = belt_.request(type_, distance_); }
+
+private:
+    manager::ActionStatus check_feedback() const override { return belt_.check(req_seq_); }
+    void safe_stop() override { belt_.safe_stop(); }
+
+    BeltActionResource& belt_;
+    rmcs_dart_guidance::msg::BeltActionType type_;
+    double distance_{0.0};
+    uint32_t req_seq_{0};
+};
+
+// Belt 走到相对软件零点的目标角 target_angle（rad，向下为负）
+class BeltGotoAction final : public ActionWithTimeout {
+public:
+    BeltGotoAction(
+        std::string name, BeltActionResource& belt, double target_angle,
+        uint64_t timeout_ticks)
+        : ActionWithTimeout(std::move(name), timeout_ticks)
+        , belt_(belt)
+        , target_angle_(target_angle) {}
+
+    void on_enter() override { req_seq_ = belt_.request_goto(target_angle_); }
+
+private:
+    manager::ActionStatus check_feedback() const override { return belt_.check(req_seq_); }
+    void safe_stop() override { belt_.safe_stop(); }
+
+    BeltActionResource& belt_;
+    double target_angle_;
+    uint32_t req_seq_{0};
+};
+
+class FillingCommandAction final : public ActionWithTimeout {
+public:
+    FillingCommandAction(
+        std::string name, FillingActionResource& filling,
+        rmcs_dart_guidance::msg::FillingActionType type, uint64_t timeout_ticks)
+        : ActionWithTimeout(std::move(name), timeout_ticks)
+        , filling_(filling)
+        , type_(type) {}
+
+    void on_enter() override { req_seq_ = filling_.request(type_); }
+
+private:
+    manager::ActionStatus check_feedback() const override { return filling_.check(req_seq_); }
+    void safe_stop() override { filling_.safe_stop(); }
+
+    FillingActionResource& filling_;
+    rmcs_dart_guidance::msg::FillingActionType type_;
+    uint32_t req_seq_{0};
+};
+
+class CarriageCommandAction final : public ActionWithTimeout {
+public:
+    CarriageCommandAction(
+        std::string name, CarriageActionResource& carriage,
+        rmcs_dart_guidance::msg::CarriageActionType type, uint64_t timeout_ticks,
+        int64_t target_encoder = 0)
+        : ActionWithTimeout(std::move(name), timeout_ticks)
+        , carriage_(carriage)
+        , type_(type)
+        , target_encoder_(target_encoder) {}
+
+    void on_enter() override { req_seq_ = carriage_.request(type_, target_encoder_); }
+
+private:
+    manager::ActionStatus check_feedback() const override { return carriage_.check(req_seq_); }
+    void safe_stop() override { carriage_.safe_stop(); }
+
+    CarriageActionResource& carriage_;
+    rmcs_dart_guidance::msg::CarriageActionType type_;
+    int64_t target_encoder_{0};
+    uint32_t req_seq_{0};
 };
 
 class TriggerServoAction final : public manager::IAction {
@@ -252,69 +382,25 @@ private:
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 2. 通用带序号发令 Action
-// ═════════════════════════════════════════════════════════════════════════════
-
-template <typename Resource, typename CommandType, typename ParamT = double>
-class SeqCommandAction final : public manager::IAction {
-public:
-    SeqCommandAction(
-        std::string name, Resource& resource, CommandType cmd, uint64_t timeout_ticks,
-        ParamT param = ParamT{})
-        : IAction(std::move(name))
-        , resource_(resource)
-        , cmd_(cmd)
-        , timeout_ticks_(timeout_ticks)
-        , param_(param) {}
-
-    void on_enter() override { req_seq_ = resource_.request(cmd_, param_); }
-
-    manager::ActionStatus update() override {
-        const auto status = resource_.check(req_seq_);
-        if (status == manager::ActionStatus::SUCCESS)
-            return manager::ActionStatus::SUCCESS;
-        if (status == manager::ActionStatus::FAILURE)
-            return fail(manager::ActionFailureReason::DEPENDENCY_FAILURE);
-        if (timeout_ticks_ > 0 && elapsed_ticks() >= timeout_ticks_)
-            return fail(manager::ActionFailureReason::TIMEOUT);
-        return manager::ActionStatus::RUNNING;
-    }
-
-    void on_failure() override { resource_.safe_stop(); }
-
-    void on_cancel(manager::ActionCancelReason reason) override {
-        if (reason != manager::ActionCancelReason::NORMAL_COMPLETION)
-            resource_.safe_stop();
-    }
-
-private:
-    Resource& resource_;
-    CommandType cmd_;
-    uint64_t timeout_ticks_;
-    ParamT param_;
-    uint32_t req_seq_{0};
-};
-
-// ═════════════════════════════════════════════════════════════════════════════
-// 3. 任务剧本与构建工厂
+// 3. 任务剧本参数与构建工厂
 // ═════════════════════════════════════════════════════════════════════════════
 
 struct NewDartSettings {
     static constexpr int kMaxSlots = 8;
 
     int dart_count{4};
-    std::array<int64_t, kMaxSlots> staypoints{};
-    double belt_trigger_distance{50.5};
-    // Belt 软件零点：HOME_TO_STALL 后执行 CALIBRATE 时的左右编码器角度。
-    // Belt GOTO 目标角均相对该软件零点（向下为负、向上为正），以下角度待实测填写：
-    double belt_bottom_angle{-45.0};       // 第 1 步 Belt 最底承接位置（相对零点目标角 rad）
-    double belt_above_lk_angle{-20.0};     // 第 2 步 Belt 带镖超过 LK 装填区的目标角（rad）
+    double belt_trigger_distance{50.5};   // 顶部软件零点到固定扳机/发射位置的距离（取正数）
+
+    // Belt 目标角均相对顶部标定软件零点（向下为负、向上为正），以下为待实测参数：
+    double belt_bottom_angle{-56.0};      // 第 1 步 Belt 最底承接位置目标角（rad，应低于发射位）
+    double belt_above_lk_angle{-20.0};    // 第 2 步 Belt 带镖越过 LK 装填区的目标角（rad）
+
     bool filling_enabled{true};
-    uint64_t home_timeout_ticks{60000};    // 归零类超时 tick（默认 60s）
-    uint64_t action_timeout_ticks{30000};  // 普通机构动作超时 tick（默认 30s）
-    int64_t filling_slide_delay_ticks{800}; // 放平后新镖自然滑入预装填位的延时 tick（默认 0.8s）
-    uint64_t trigger_lock_settle_ticks{300}; // 扳机扣上稳定 tick（默认 0.3s）
-    uint64_t trigger_fire_settle_ticks{500}; // 扳机触发完成窗口 tick（默认 0.5s）
+    uint64_t home_timeout_ticks{60000};
+    uint64_t action_timeout_ticks{30000};
+    int64_t filling_slide_delay_ticks{800};
+    uint64_t trigger_lock_settle_ticks{300};
+    uint64_t trigger_fire_settle_ticks{500};
     int64_t init_carriage_park_rel{0};
 
     bool configured() const {
@@ -324,143 +410,131 @@ struct NewDartSettings {
     }
 };
 
-using BeltSeqAction = SeqCommandAction<BeltActionResource, rmcs_dart_guidance::msg::BeltActionType>;
-using FillingSeqAction =
-    SeqCommandAction<FillingActionResource, rmcs_dart_guidance::msg::FillingActionType>;
-using CarriageSeqAction =
-    SeqCommandAction<CarriageActionResource, rmcs_dart_guidance::msg::CarriageActionType, int64_t>;
+namespace detail {
 
-// 第 1~7 步：装填并把镖带到发射位 → 扳机扣上 → Belt 回软件零位（扳机保持扣上）
-inline void append_load_and_lock_actions(
-    const std::shared_ptr<manager::Task>& task, BeltActionResource& belt, FillingActionResource& filling,
-    TriggerServoResource& trigger, const NewDartSettings& settings) {
-    using BeltType = rmcs_dart_guidance::msg::BeltActionType;
-    using FillingType = rmcs_dart_guidance::msg::FillingActionType;
+using BeltType = rmcs_dart_guidance::msg::BeltActionType;
+using FillingType = rmcs_dart_guidance::msg::FillingActionType;
+using CarriageType = rmcs_dart_guidance::msg::CarriageActionType;
 
-    // 1. LK 从上顶点向下到下限位；Belt 已在最底承接位，挡镖舵机处于挡镖位防掉镖。
-    //    保守先让 Belt 下行到最底并位置保持，再让 LK 下行；挡镖舵机先写挡镖位。
+// 第 1~7 步：装填并带到发射位置 → 扳机扣上 → Belt 回软件零位（扳机保持扣上）
+inline void append_load_and_lock_steps(
+    const std::shared_ptr<manager::Task>& task, BeltActionResource& belt,
+    FillingActionResource& filling, TriggerServoResource& trigger,
+    const NewDartSettings& settings) {
+    // 第 1 步：挡镖舵机在挡镖位，Belt 先到最底承接位，然后 LK 从上顶点向下运行到下限位
     if (settings.filling_enabled)
-        task->then(std::make_shared<FillingSeqAction>(
-            "filling_servo_block", filling, FillingType::SERVO_BLOCK, settings.action_timeout_ticks));
-
-    task->then(std::make_shared<BeltSeqAction>(
-        "belt_to_bottom_catch", belt, BeltType::GOTO, settings.action_timeout_ticks,
-        settings.belt_bottom_angle));
-
+        task->then(std::make_shared<FillingCommandAction>(
+            "servo_block", filling, FillingType::SERVO_BLOCK, settings.action_timeout_ticks));
+    task->then(std::make_shared<BeltGotoAction>(
+        "belt_to_bottom_catch", belt, settings.belt_bottom_angle, settings.action_timeout_ticks));
     if (settings.filling_enabled)
-        task->then(std::make_shared<FillingSeqAction>(
-            "filling_lk_down_to_limit", filling, FillingType::DOWN_TO_LIMIT,
-            settings.action_timeout_ticks));
+        task->then(std::make_shared<FillingCommandAction>(
+            "lk_down_to_limit", filling, FillingType::DOWN_TO_LIMIT, settings.action_timeout_ticks));
 
-    // 2. Belt 带飞镖向上超过 LK 装填区（角度待实测，Belt 成功后持续位置保持）
-    task->then(std::make_shared<BeltSeqAction>(
-        "belt_above_lk_loading", belt, BeltType::GOTO, settings.action_timeout_ticks,
-        settings.belt_above_lk_angle));
+    // 第 2 步：Belt 带飞镖向上运行，超过 LK 装填位置
+    task->then(std::make_shared<BeltGotoAction>(
+        "belt_above_lk_loading", belt, settings.belt_above_lk_angle, settings.action_timeout_ticks));
 
-    // 3. LK 向上回到顶点限位（期间 Belt 保持上一目标角不动）
+    // 第 3 步：LK 向上回到顶点限位（Belt 保持在超过 LK 装填区的目标角不动）
     if (settings.filling_enabled)
-        task->then(std::make_shared<FillingSeqAction>(
-            "filling_lk_up_to_limit", filling, FillingType::UP_TO_LIMIT,
-            settings.action_timeout_ticks));
+        task->then(std::make_shared<FillingCommandAction>(
+            "lk_up_to_limit", filling, FillingType::UP_TO_LIMIT, settings.action_timeout_ticks));
 
-    // 4. 挡镖舵机放平，下一支新镖靠重力自然滑入预装填位（第二支在扳机上方自然卡住排队）
+    // 第 4 步：挡镖舵机放平，下一支新镖自然滑入预装填位（第二支在扳机上方自然卡住）
     if (settings.filling_enabled) {
-        task->then(std::make_shared<FillingSeqAction>(
-            "filling_servo_release", filling, FillingType::SERVO_RELEASE,
-            settings.action_timeout_ticks));
+        task->then(std::make_shared<FillingCommandAction>(
+            "servo_release", filling, FillingType::SERVO_RELEASE, settings.action_timeout_ticks));
         task->then(std::make_shared<manager::DelayAction>(
-            "filling_slide_delay", static_cast<uint64_t>(
-                                       std::max<int64_t>(0, settings.filling_slide_delay_ticks))));
+            "slide_into_preload_delay",
+            static_cast<uint64_t>(std::max<int64_t>(0, settings.filling_slide_delay_ticks))));
     }
 
-    // 5. Belt 带当前这支镖下到发射位置（复用已有 belt_trigger_distance，向零点下方目标角走）
-    task->then(std::make_shared<BeltSeqAction>(
-        "belt_to_fire_position", belt, BeltType::GOTO, settings.action_timeout_ticks,
-        -std::abs(settings.belt_trigger_distance)));
+    // 第 5 步：Belt 带当前这支镖下到发射位置（目标角 = -belt_trigger_distance）
+    task->then(std::make_shared<BeltGotoAction>(
+        "belt_to_fire_position", belt, -std::abs(settings.belt_trigger_distance),
+        settings.action_timeout_ticks));
 
-    // 6. 扳机扣上
+    // 第 6 步：扳机扣上
     task->then(std::make_shared<TriggerServoAction>(
         "trigger_lock", trigger, true, settings.trigger_lock_settle_ticks));
 
-    // 7. Belt 回软件零位让开（扳机保持扣上）
-    task->then(std::make_shared<BeltSeqAction>(
-        "belt_return_zero", belt, BeltType::GOTO, settings.action_timeout_ticks, 0.0));
+    // 第 7 步：Belt 回到软件零位（扳机保持扣上）
+    task->then(std::make_shared<BeltGotoAction>(
+        "belt_return_zero", belt, 0.0, settings.action_timeout_ticks));
 }
 
-inline void append_fire_actions(
-    const std::shared_ptr<manager::Task>& task, TriggerServoResource& trigger, manager::ManagerRuntimeState& runtime_state,
-    const NewDartSettings& settings) {
+// 第 8 步：扳机触发并在成功后递增发射计数
+inline void append_fire_step(
+    const std::shared_ptr<manager::Task>& task, TriggerServoResource& trigger,
+    manager::ManagerRuntimeState& runtime_state, const NewDartSettings& settings) {
     task->then(std::make_shared<TriggerServoAction>(
         "trigger_fire", trigger, false, settings.trigger_fire_settle_ticks));
     task->then(std::make_shared<manager::FireCountIncrementAction>(
         "fire_count_increment", runtime_state.fire_count));
 }
 
+} // namespace detail
+
 inline std::shared_ptr<manager::Task> make_task(
     const std::string& cmd, BeltActionResource& belt, CarriageActionResource& carriage,
     FillingActionResource& filling, ChassisActionResource& chassis, TriggerServoResource& trigger,
     manager::ManagerRuntimeState& runtime_state, const NewDartSettings& settings) {
     (void)chassis;
+    using namespace detail;
 
-    using BeltType = rmcs_dart_guidance::msg::BeltActionType;
-    using FillingType = rmcs_dart_guidance::msg::FillingActionType;
-    using CarriageType = rmcs_dart_guidance::msg::CarriageActionType;
-
-    constexpr uint64_t kCalibrateTimeoutTicks = 1000;
+    constexpr uint64_t kCalibrateTimeout = 1000;
 
     if (cmd == "dart-init") {
         auto task = std::make_shared<manager::Task>("dart-init", "初始化");
-        task->then(std::make_shared<BeltSeqAction>(
+        task->then(std::make_shared<BeltCommandAction>(
             "belt_home", belt, BeltType::HOME_TO_STALL, settings.home_timeout_ticks));
-        task->then(std::make_shared<BeltSeqAction>(
-            "belt_calibrate", belt, BeltType::CALIBRATE, kCalibrateTimeoutTicks));
+        task->then(std::make_shared<BeltCommandAction>(
+            "belt_calibrate", belt, BeltType::CALIBRATE, kCalibrateTimeout));
         if (settings.filling_enabled) {
-            task->then(std::make_shared<FillingSeqAction>(
-                "filling_lk_init_up", filling, FillingType::UP_TO_LIMIT,
-                settings.home_timeout_ticks));
-            task->then(std::make_shared<FillingSeqAction>(
-                "filling_servo_init_block", filling, FillingType::SERVO_BLOCK,
-                settings.action_timeout_ticks));
+            task->then(std::make_shared<FillingCommandAction>(
+                "lk_init_up_to_top", filling, FillingType::UP_TO_LIMIT, settings.home_timeout_ticks));
+            task->then(std::make_shared<FillingCommandAction>(
+                "servo_init_block", filling, FillingType::SERVO_BLOCK, settings.action_timeout_ticks));
         }
-        task->then(std::make_shared<CarriageSeqAction>(
+        task->then(std::make_shared<CarriageCommandAction>(
             "carriage_home", carriage, CarriageType::HOME, settings.home_timeout_ticks));
-        task->then(std::make_shared<CarriageSeqAction>(
-            "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeoutTicks));
-        task->then(std::make_shared<CarriageSeqAction>(
+        task->then(std::make_shared<CarriageCommandAction>(
+            "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeout));
+        task->then(std::make_shared<CarriageCommandAction>(
             "carriage_park_off_switch", carriage, CarriageType::GOTO,
             settings.action_timeout_ticks, settings.init_carriage_park_rel));
         return task;
     }
 
-    // ── 装填单步台架调试命令 ──
+    // 装填机构单步台架调试命令
     if (cmd == "dart-lk-up" && settings.filling_enabled) {
         auto task = std::make_shared<manager::Task>(cmd, "LK 上行到上极限");
-        task->then(std::make_shared<FillingSeqAction>(
+        task->then(std::make_shared<FillingCommandAction>(
             "lk_up", filling, FillingType::UP_TO_LIMIT, settings.action_timeout_ticks));
         return task;
     }
     if (cmd == "dart-lk-down" && settings.filling_enabled) {
         auto task = std::make_shared<manager::Task>(cmd, "挡镖后 LK 下行到下极限");
-        task->then(std::make_shared<FillingSeqAction>(
+        task->then(std::make_shared<FillingCommandAction>(
             "block_before_down", filling, FillingType::SERVO_BLOCK, settings.action_timeout_ticks));
-        task->then(std::make_shared<FillingSeqAction>(
+        task->then(std::make_shared<FillingCommandAction>(
             "lk_down", filling, FillingType::DOWN_TO_LIMIT, settings.action_timeout_ticks));
         return task;
     }
     if (cmd == "dart-filling-block") {
         auto task = std::make_shared<manager::Task>(cmd, "挡镖舵机到挡镖位");
-        task->then(std::make_shared<FillingSeqAction>(
+        task->then(std::make_shared<FillingCommandAction>(
             "servo_block", filling, FillingType::SERVO_BLOCK, settings.action_timeout_ticks));
         return task;
     }
     if (cmd == "dart-filling-release") {
         auto task = std::make_shared<manager::Task>(cmd, "挡镖舵机到放平位");
-        task->then(std::make_shared<FillingSeqAction>(
+        task->then(std::make_shared<FillingCommandAction>(
             "servo_release", filling, FillingType::SERVO_RELEASE, settings.action_timeout_ticks));
         return task;
     }
 
-    // ── 装填→击发循环任务（步骤完全按机械给定顺序）──
+    // 装填→击发任务
     if (cmd == "dart-launch-prepare" || cmd == "dart-cycle") {
         const bool slot_ok = settings.configured()
                           && runtime_state.fire_count < static_cast<uint32_t>(settings.dart_count);
@@ -468,44 +542,40 @@ inline std::shared_ptr<manager::Task> make_task(
             cmd, cmd == "dart-cycle" ? "完整单发装填击发循环" : "装填准备至待击发");
         task->then(std::make_shared<manager::ConfigurationGuardAction>(
             "cycle_settings_and_slot_guard", slot_ok));
-        append_load_and_lock_actions(task, belt, filling, trigger, settings);
+        append_load_and_lock_steps(task, belt, filling, trigger, settings);
         if (cmd == "dart-cycle")
-            append_fire_actions(task, trigger, runtime_state, settings);
+            append_fire_step(task, trigger, runtime_state, settings);
         return task;
     }
 
     if (cmd == "dart-fire") {
-        const bool can_fire = settings.dart_count <= 0
-                           || static_cast<int>(runtime_state.fire_count) < settings.dart_count;
+        const bool can_fire = static_cast<int>(runtime_state.fire_count) < settings.dart_count;
         auto task = std::make_shared<manager::Task>(cmd, "扳机触发发射");
-        task->then(std::make_shared<manager::ConfigurationGuardAction>(
-            "darts_remaining", can_fire));
-        append_fire_actions(task, trigger, runtime_state, settings);
+        task->then(std::make_shared<manager::ConfigurationGuardAction>("darts_remaining", can_fire));
+        append_fire_step(task, trigger, runtime_state, settings);
         return task;
     }
 
-    // ── 既有同步带与弹舱调试任务 ──
+    // 既有台架调试命令
     if (cmd == "dart-belt-down") {
-        auto task = std::make_shared<manager::Task>("dart-belt-down", "同步带下拉到扳机位");
-        task->then(std::make_shared<BeltSeqAction>(
+        auto task = std::make_shared<manager::Task>(cmd, "同步带下拉到扳机位");
+        task->then(std::make_shared<BeltCommandAction>(
             "belt_down_to_trigger", belt, BeltType::PULL_TO_TRIGGER, settings.action_timeout_ticks,
             -std::abs(settings.belt_trigger_distance)));
         return task;
     }
-
     if (cmd == "dart-belt-up") {
-        auto task = std::make_shared<manager::Task>("dart-belt-up", "同步带推回顶位");
-        task->then(std::make_shared<BeltSeqAction>(
+        auto task = std::make_shared<manager::Task>(cmd, "同步带推回顶位");
+        task->then(std::make_shared<BeltCommandAction>(
             "belt_up_to_stall", belt, BeltType::RETURN_TO_STALL, settings.action_timeout_ticks));
         return task;
     }
-
     if (cmd == "dart-carriage-home") {
-        auto task = std::make_shared<manager::Task>("dart-carriage-home", "弹舱单独归零");
-        task->then(std::make_shared<CarriageSeqAction>(
+        auto task = std::make_shared<manager::Task>(cmd, "弹舱单独归零");
+        task->then(std::make_shared<CarriageCommandAction>(
             "carriage_home", carriage, CarriageType::HOME, settings.home_timeout_ticks));
-        task->then(std::make_shared<CarriageSeqAction>(
-            "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeoutTicks));
+        task->then(std::make_shared<CarriageCommandAction>(
+            "carriage_calibrate", carriage, CarriageType::CALIBRATE, kCalibrateTimeout));
         return task;
     }
 
@@ -518,7 +588,7 @@ inline std::shared_ptr<manager::Task> make_task(
         if (ec != std::errc{} || ptr != arg.data() + arg.size())
             return nullptr;
         auto task = std::make_shared<manager::Task>(cmd, "弹舱定点闭环");
-        task->then(std::make_shared<CarriageSeqAction>(
+        task->then(std::make_shared<CarriageCommandAction>(
             "carriage_goto", carriage, CarriageType::GOTO, settings.action_timeout_ticks,
             target_encoder));
         return task;

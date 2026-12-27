@@ -128,9 +128,12 @@ if(BUILD_TESTING
       rmcs_msgs
       pluginlib
     )
-    target_link_libraries(new_dart_actions_test ${rclcpp_LIBRARIES} ${rmcs_executor_LIBRARIES})
+    get_filename_component(RMCS_WS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     add_test(NAME new_dart_actions COMMAND new_dart_actions_test --ros-args -p update_rate:=5000.0)
-    set_tests_properties(new_dart_actions PROPERTIES TIMEOUT 30)
+    set_tests_properties(new_dart_actions PROPERTIES
+      TIMEOUT 30
+      ENVIRONMENT "AMENT_PREFIX_PATH=${RMCS_WS_ROOT}/install:$ENV{AMENT_PREFIX_PATH};LD_LIBRARY_PATH=${RMCS_WS_ROOT}/install/lib:$ENV{LD_LIBRARY_PATH}"
+    )
 endif()
 
 ament_export_include_directories(include)

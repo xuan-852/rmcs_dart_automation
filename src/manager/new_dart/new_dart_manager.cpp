@@ -54,16 +54,10 @@ public:
         int64_t dart_count = 0;
         get_parameter_or("dart_count", dart_count, int64_t{0});
         settings_.dart_count = static_cast<int>(dart_count);
-        for (int i = 0; i < NewDartSettings::kMaxSlots; ++i) {
-            int64_t staypoint = 0;
-            get_parameter_or(
-                "dart_" + std::to_string(i) + "_carriage_staypoint", staypoint, int64_t{0});
-            settings_.staypoints[static_cast<std::size_t>(i)] = staypoint;
-        }
         get_parameter_or("belt_trigger_distance", settings_.belt_trigger_distance, 0.0);
         get_parameter_or(
             "dart_init_carriage_park_rel", settings_.init_carriage_park_rel, int64_t{0});
-        get_parameter_or("belt_bottom_angle", settings_.belt_bottom_angle, -45.0);
+        get_parameter_or("belt_bottom_angle", settings_.belt_bottom_angle, -56.0);
         get_parameter_or("belt_above_lk_angle", settings_.belt_above_lk_angle, -20.0);
         get_parameter_or("filling_enabled", settings_.filling_enabled, true);
 

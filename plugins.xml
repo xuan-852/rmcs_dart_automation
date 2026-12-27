@@ -35,6 +35,9 @@
   <class type="rmcs_dart_guidance::v2::DartAgentRemoteBridge" base_class_type="rmcs_executor::Component">
     <description>DR16 switch-to-command bridge for the new launcher DartAgent.</description>
   </class>
+  <class type="rmcs_dart_guidance::v2::BenchCommandBridge" base_class_type="rmcs_executor::Component">
+    <description>Bench-only ROS topic to DartAgent command bridge. Never load with DartAgentRemoteBridge.</description>
+  </class>
   <class type="rmcs_dart_guidance::v2::DartStickSim" base_class_type="rmcs_executor::Component">
     <description>Bench-only DR16 switch simulator. Do not use on the field.</description>
   </class>

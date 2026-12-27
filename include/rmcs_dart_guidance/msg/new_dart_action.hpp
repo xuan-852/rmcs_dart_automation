@@ -27,6 +27,7 @@ struct BeltActionCommand {
     double torque_limit{0.0};              // >0 时覆盖组件默认力矩上限；<=0 用组件 yaml 默认值
     double approach_distance{0.0};         // >0 时覆盖碰撞切换距离（rad）
     double approach_velocity{0.0};         // >0 时覆盖低速靠近速度（rad/s）
+    double target_angle{0.0};              // 仅 GOTO 使用：相对软件零点的目标角度（rad，向下为负）
 };
 
 // 弹舱上层动作类型
@@ -63,14 +64,14 @@ enum class FillingActionType : uint8_t {
     HOLD = 1,             // LK 速度 0 保持，挡镖舵机回挡镖位（故障安全态，防掉镖）
     UP_TO_LIMIT = 2,      // LK 定速向上运行到上极限
     DOWN_TO_LIMIT = 3,    // LK 定速向下运行到下极限（任务应先确保挡镖舵机在挡镖位）
-    SERVO_BLOCK = 4,      // 挡镖舵机到挡镖位（机械自分镖，不做精密下放时序）
-    SERVO_RELEASE = 5,    // 挡镖舵机到放平位（新镖自然滑入预装填位，第二支自然卡住排队）
+    SERVO_BLOCK = 4,      // 挡镖舵机到挡镖位（只写舵机口，机械自分镖不做精密下放时序）
+    SERVO_RELEASE = 5,    // 挡镖舵机到放平位（只写舵机口）
+    SAFE_HOLD = 6,        // 故障安全态：LK 停住且挡镖舵机回挡镖位（仅供 safe_stop 使用）
 };
 
 struct FillingActionCommand {
     uint32_t seq{0};
     FillingActionType type{FillingActionType::IDLE};
-    double param{0.0};    // 可选速度覆盖（rad/s，>0 时覆盖 LK 速度默认参数）
 };
 
 // 机构执行组件回执（ack_seq 必须等于下发的 seq 才代表对应命令的状态）
